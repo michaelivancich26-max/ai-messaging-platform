@@ -149,9 +149,11 @@ export default function Sidebar({ activeRoomName, onBrowseClick, mobileOpen, onM
 
           {!collapsed && roomsOpen && (
             <ul className="mt-0.5">
-              {rooms.filter(r => !r.name.startsWith("arena-")).length === 0 ? (
+              {/* Group rooms only. Bot and match rooms (every Rapid round you've
+                  played, under its raw id) have their own surfaces. */}
+              {rooms.filter(r => !r.name.startsWith("arena-") && !r.name.startsWith("comp-")).length === 0 ? (
                 <li className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">No rooms yet</li>
-              ) : rooms.filter(r => !r.name.startsWith("arena-")).map(room => (
+              ) : rooms.filter(r => !r.name.startsWith("arena-") && !r.name.startsWith("comp-")).map(room => (
                 <li key={room.id}>
                   <button onClick={() => handleRoomClick(room)}
                     className={`flex w-full flex-col rounded-lg px-3 py-1.5 transition-colors text-left

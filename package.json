@@ -11,7 +11,8 @@
     "props:generate": "ts-node-dev --transpile-only --no-notify scripts/generate-propositions.ts",
     "auth:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-auth-interop.ts",
     "auth:impersonation": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-impersonation.ts",
-    "auth:matchauthz": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-match-authz.ts"
+    "auth:matchauthz": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-match-authz.ts",
+    "rapid:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-rapid.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.36.3",
