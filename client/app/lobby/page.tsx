@@ -477,7 +477,9 @@ function BrowseRooms({ userId, onJoined, onCreateClick, onMenuClick }: { userId:
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password, userId }),
       });
-      const { ok } = await res.json().catch(() => ({ ok: false }));
+      const { ok, error, code } = await res.json().catch(() => ({ ok: false }));
+      // A right password into a full room isn't an incorrect one.
+      if (code === "room_full" || res.status === 429) { setAuthError(error ?? "Couldn't join this room."); return; }
       if (ok) {
         sessionStorage.setItem(`room-pw:${authRoom.name}`, password);
         setAuthRoom(null);

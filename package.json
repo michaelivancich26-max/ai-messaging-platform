@@ -17,7 +17,8 @@
     "judge:outage:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-judge-outage.ts",
     "fishbowl:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-fishbowl.ts",
     "stats:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-stats.ts",
-    "races:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-races.ts"
+    "races:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-races.ts",
+    "leftovers:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-leftovers.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.36.3",

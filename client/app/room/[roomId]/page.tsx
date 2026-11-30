@@ -265,6 +265,12 @@ export default function RoomPage() {
     });
     socket.on("roomDeleted", () => router.push("/lobby"));
     socket.on("kicked", () => router.push("/lobby"));
+    // The room is at its member limit and we aren't a member: say so, then go
+    // back — the server won't let this socket in.
+    socket.on("roomFull", ({ message }: { message?: string }) => {
+      setToast(message ?? "This room is full.");
+      setTimeout(() => router.push("/lobby"), 1800);
+    });
     socket.on("inviteSent", ({ targetUsername }: { targetUsername?: string }) => {
       if (targetUsername) setInviteStatus(p => ({ ...p, [targetUsername]: "sent" }));
     });
@@ -605,6 +611,7 @@ export default function RoomPage() {
       socket.off("rateLimited");
       socket.off("roomDeleted");
       socket.off("kicked");
+      socket.off("roomFull");
       socket.off("inviteSent");
       socket.off("inviteError");
       socket.off("pollSuggested");
@@ -662,7 +669,10 @@ export default function RoomPage() {
       .then(data => {
         // Apply room meta (proposition, stances) immediately from HTTP — no socket timing dep
         if (data.roomMeta) {
-          setRoomMeta(data.roomMeta);
+          // Merge, as the socket's roomMeta handler does: this can land after
+          // the socket's, and replacing dropped what only the socket sends
+          // (moderation state, a custom opponent's name).
+          setRoomMeta(prev => (prev ? { ...prev, ...data.roomMeta } : data.roomMeta));
           if (Array.isArray(data.roomMeta.stances) && data.roomMeta.stances.length > 0) {
             setStances(data.roomMeta.stances);
           }
@@ -1564,7 +1574,7 @@ export default function RoomPage() {
             </button>
             <span className="text-xs font-semibold text-gray-700 dark:text-gray-300 truncate">
               {isBotRoom
-                ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? "Bot"}`
+                ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? (roomMeta as any)?.botName ?? "Bot"}`
                 : roomTitle(roomId, { proposition: (roomMeta as any)?.proposition })}
             </span>
           </div>
@@ -1613,7 +1623,7 @@ export default function RoomPage() {
           {dmPartner
             ? `@ ${dmPartner}`
             : isBotRoom
-            ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? "Bot"}`
+            ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? (roomMeta as any)?.botName ?? "Bot"}`
             : isRapidMatch
             ? "Rapid Fire"
             // Which kind of match — "Competitive Match" covered three.
@@ -2444,7 +2454,10 @@ export default function RoomPage() {
 
       {/* Rapid is a timed duel; an AI summary of it mid-round is an assistant
           by another name. */}
-      {!isRapidMatch && <FunctionsBar onSummarize={() => setSummarizeModalOpen(true)} summarizing={summarizing} />}
+      {/* No AI summary in any match — it's an assistant for one side, and the
+          server refuses it — so a match keeps only Share Link. The button used
+          to sit there in Battle Grounds, team and bracket matches doing nothing. */}
+      {!isRapidMatch && <FunctionsBar onSummarize={isCompetitiveRoom ? undefined : () => setSummarizeModalOpen(true)} summarizing={summarizing} />}
 
       {/* Typing indicator (Rapid shows it in the thread, as "is replying…") */}
       {typingUsers.size > 0 && !isRapidMatch && (() => {
