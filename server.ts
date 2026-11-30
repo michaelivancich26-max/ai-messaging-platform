@@ -11,7 +11,7 @@ import { evaluateClaim, computeCredibility, SCORE_WEIGHTS } from "./services/cla
 import { summarizeConversation } from "./services/summarizer";
 import { coachMatch } from "./services/coach";
 import { containsSlur } from "./services/contentFilter";
-import { respondAsBot, BOT_IDS, BOT_TIER, judgeMatch, scoreMatch, isBuiltinBot, CUSTOM_NAME_MAX, CUSTOM_PERSONA_MAX } from "./services/debateBot";
+import { respondAsBot, BOT_IDS, BOT_TIER, judgeMatch, scoreMatch, isBuiltinBot, JudgeUnavailableError, firstJsonObject, CUSTOM_NAME_MAX, CUSTOM_PERSONA_MAX } from "./services/debateBot";
 import { randomUUID } from "crypto";
 import { publicAuthor } from "./services/publicUser";
 import { computeMedals, type MedalStats } from "./services/medals";
@@ -3726,6 +3726,10 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
 
     let winnerId = forcedWinner ?? match.challengerId;
     let verdict = "The debate was inconclusive.";
+    // The model's own pick, if it gave a valid one. Without it, winnerId above
+    // is just the challenger — and a failed judge call used to settle the match
+    // that way, rating and all.
+    let modelWinner: string | null = null;
 
     if (forcedWinner) {
       // The winner is already decided — by forfeit, or by leading the bar when
@@ -3748,16 +3752,27 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
           messages: [{ role: "user", content: judgePrompt }],
         });
         const raw = response.content[0].type === "text" ? response.content[0].text.trim() : "";
-        // Slice to the last "}" so trailing prose after the JSON object doesn't break the parse.
-        const jsonStart = raw.indexOf("{");
-        const jsonEnd = raw.lastIndexOf("}");
-        const parsed = JSON.parse(jsonStart >= 0 && jsonEnd > jsonStart ? raw.slice(jsonStart, jsonEnd + 1) : raw);
+        const parsed = JSON.parse(firstJsonObject(raw) ?? raw);
         if (parsed.winnerId === match.challengerId || parsed.winnerId === match.challengedId) {
-          winnerId = parsed.winnerId;
+          winnerId = modelWinner = parsed.winnerId;
         }
-        if (typeof parsed.verdict === "string" && parsed.verdict) verdict = parsed.verdict;
+        if (modelWinner && typeof parsed.verdict === "string" && parsed.verdict) verdict = parsed.verdict;
       } catch (e) {
         console.error("[competitive judge]", e);
+      }
+
+      // No pick from the model: the scored claims decide, if both sides have
+      // some. If they don't either, nothing is settled — the match goes back to
+      // 'active' for the players (or the abandoned-match sweep) to try again.
+      if (!modelWinner) {
+        const r = await rubricVerdictFor(roomRows.id, match.challengerId, match.challengedId);
+        if (!r.winnerId) {
+          await prisma.$executeRawUnsafe(
+            `UPDATE "CompetitiveMatch" SET status='active' WHERE "roomName"=$1 AND status='judging'`, roomName);
+          throw new JudgeUnavailableError();
+        }
+        winnerId = r.winnerId;
+        verdict = `Decided on the scored claims: ${r.scoreA}/100 against ${r.scoreB}/100.`;
       }
 
       // ── Judge coherence ────────────────────────────────────────────────────
@@ -3773,7 +3788,8 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
       // which is exactly the Arena arrangement.
       try {
         const r = await rubricVerdictFor(roomRows.id, match.challengerId, match.challengedId);
-        await recordJudgeShadow(roomName, winnerId, r, RANKED_JUDGE);
+        // The model's call, not a rubric fallback, is what the comparison is for.
+        await recordJudgeShadow(roomName, modelWinner, r, RANKED_JUDGE);
         if (RANKED_JUDGE === "rubric" && r.winnerId) {
           if (r.winnerId !== winnerId) {
             console.log("[judge] rubric overrode model", { roomName, model: winnerId, rubric: r.winnerId, a: r.scoreA, b: r.scoreB });
@@ -3912,6 +3928,9 @@ app.post("/api/competitive/complete", aiRouteLimiter, async (req, res) => {
     if (!payload) return res.status(404).json({ error: "Match not found" });
     res.json(payload);
   } catch (e) {
+    if (e instanceof JudgeUnavailableError) {
+      return res.status(503).json({ error: "The judge couldn't reach a decision — try again in a moment.", code: "judge_unavailable" });
+    }
     console.error("[competitive complete]", e);
     res.status(500).json({ error: "Failed to complete match" });
   }
@@ -4545,8 +4564,12 @@ async function sweepAbandonedBattleMatches(): Promise<void> {
 
       // Enough was argued to decide it. No forcedWinner — completeCompetitiveMatch
       // does its own single-flight on status='active', so it must NOT be pre-claimed.
-      await completeCompetitiveMatch(roomName).catch(() => null);
-      console.log("[abandon] judged", roomName);
+      // A judge that can't decide leaves the match 'active' for the next pass.
+      const done = await completeCompetitiveMatch(roomName).catch((e) => {
+        if (!(e instanceof JudgeUnavailableError)) console.error("[abandon] judge", roomName, e);
+        return null;
+      });
+      if (done) console.log("[abandon] judged", roomName);
     }
   } catch (e) { console.error("[sweepAbandonedBattleMatches]", e); }
 }
@@ -5563,8 +5586,10 @@ app.post("/api/team/complete", aiRouteLimiter, async (req, res) => {
 
     let winningSide: "A" | "B" = "A";
     let verdict = "The debate was inconclusive.";
+    let decided = false;
 
     if (forfeitUserId) {
+      decided = true;
       // Forfeiting side loses
       winningSide = teamA.includes(forfeitUserId) ? "B" : "A";
       verdict = "A team forfeited the match.";
@@ -5582,14 +5607,32 @@ app.post("/api/team/complete", aiRouteLimiter, async (req, res) => {
           messages: [{ role: "user", content: judgePrompt }],
         });
         const raw = response.content[0].type === "text" ? response.content[0].text.trim() : "";
-        // Slice to the last "}" so trailing prose after the JSON object doesn't break the parse.
-        const jsonStart = raw.indexOf("{");
-        const jsonEnd = raw.lastIndexOf("}");
-        const parsed = JSON.parse(jsonStart >= 0 && jsonEnd > jsonStart ? raw.slice(jsonStart, jsonEnd + 1) : raw);
-        if (parsed.winningSide === "A" || parsed.winningSide === "B") winningSide = parsed.winningSide;
-        if (typeof parsed.verdict === "string" && parsed.verdict) verdict = parsed.verdict;
+        const parsed = JSON.parse(firstJsonObject(raw) ?? raw);
+        const side = String(parsed.winningSide ?? "").trim().toUpperCase();
+        if (side === "A" || side === "B") { winningSide = side; decided = true; }
+        if (decided && typeof parsed.verdict === "string" && parsed.verdict) verdict = parsed.verdict;
       } catch (e) {
         console.error("[team judge]", e);
+      }
+
+      // The judge failing used to hand Team A the match ("A" is the default
+      // above), ratings included. The teams' scored claims decide instead; if
+      // there are none on one side, nothing is settled and the match reopens.
+      if (!decided) {
+        const rows = await prisma.$queryRawUnsafe<{ side: string; avg: number }[]>(
+          `SELECT CASE WHEN "claimantId" = ANY($2::text[]) THEN 'A' ELSE 'B' END AS side, AVG(score)::float8 AS avg
+             FROM "Claim"
+            WHERE "roomId" = $1 AND score IS NOT NULL AND "claimantId" = ANY($3::text[])
+            GROUP BY 1`,
+          roomRow.id, teamA, [...teamA, ...teamB],
+        ).catch(() => [] as any[]);
+        const a = rows.find((r) => r.side === "A")?.avg, b = rows.find((r) => r.side === "B")?.avg;
+        if (a == null || b == null || Math.round(a * 10) === Math.round(b * 10)) {
+          await prisma.$executeRawUnsafe(`UPDATE "TeamMatch" SET status='active' WHERE "roomName"=$1 AND status='judging'`, roomName);
+          return res.status(503).json({ error: "The judge couldn't reach a decision — try again in a moment.", code: "judge_unavailable" });
+        }
+        winningSide = a > b ? "A" : "B";
+        verdict = `Decided on the scored claims: Team A ${Math.round(a)}/100 against Team B ${Math.round(b)}/100.`;
       }
     }
 
@@ -6815,6 +6858,9 @@ app.get("/api/arena-result/:roomName", async (req, res) => {
 });
 
 // POST /api/arena-judge — idempotent: returns existing result if already judged
+const arenaRowPayload = (row: any) =>
+  ({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
+
 app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
   try {
     const userId = actorId(req)!;
@@ -6823,8 +6869,8 @@ app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
     };
     if (!roomName) return res.status(400).json({ error: "roomName required" });
 
-    const roomRows = await prisma.$queryRawUnsafe<{ id: string; botId: string | null; matchConfig: string | null; creatorId: string | null }[]>(
-      `SELECT id, "botId", "matchConfig", "creatorId" FROM "Room" WHERE name = $1 LIMIT 1`,
+    const roomRows = await prisma.$queryRawUnsafe<{ creatorId: string | null }[]>(
+      `SELECT "creatorId" FROM "Room" WHERE name = $1 AND name LIKE 'arena-%' LIMIT 1`,
       roomName,
     );
     if (roomRows.length === 0) return res.status(404).json({ error: "Room not found" });
@@ -6838,111 +6884,232 @@ app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
       return res.status(403).json({ error: "Only the room's debater can complete this match" });
     }
 
-    const existing = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`,
-      roomName,
-    );
-    if (existing.length > 0) {
-      const row = existing[0];
-      return res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
+    const out = await settleArenaMatch(roomName, userId, {
+      forfeit: forfeit === true,
+      forcedWinner: forcedWinner === "human" || forcedWinner === "bot" ? forcedWinner : undefined,
+    });
+    if (out.kind === "unavailable") {
+      return res.status(503).json({ error: "The judge couldn't reach a decision — try again in a moment.", code: "judge_unavailable" });
     }
-    const roomDbId = roomRows[0].id;
-    const botId = roomRows[0].botId ?? roomName.replace("arena-", "").split("-")[0];
-    if (!botId) return res.status(400).json({ error: "Bot not found for room" });
-    // Ranked was decided at room creation (server-authoritative): true only for a
-    // vetted live claim. Unranked practice never touches ELO or the leaderboard.
-    let ranked = false;
-    let mcPropositionId: string | null = null;
-    try {
-      const mc = JSON.parse(roomRows[0].matchConfig ?? "{}");
-      ranked = !!mc.ranked;
-      // Denormalised onto the match row so the category survives room deletion,
-      // which destroys matchConfig and leaves this row orphaned.
-      mcPropositionId = typeof mc.propositionId === "string" ? mc.propositionId : null;
-    } catch { /* unranked */ }
-    let mcCategoryId: string | null = null;
-    if (mcPropositionId) {
-      const pr = await prisma.$queryRawUnsafe<{ categoryId: string }[]>(
-        `SELECT "categoryId" FROM "Proposition" WHERE id = $1 LIMIT 1`, mcPropositionId,
-      ).catch(() => [] as any[]);
-      mcCategoryId = pr[0]?.categoryId ?? null;
-    }
-
-    // A ranked outcome must reflect the actual transcript, never a client's word.
-    // The client hands us forcedWinner:"human" when the (server-computed) bar
-    // crosses the threshold — but a no-debate POST could just assert it. For
-    // ranked matches we drop the client's forcedWinner and let judgeMatch derive
-    // the winner from the scored-claim rubric server-side: an honest win has
-    // humanAvg >= botAvg so the rubric agrees, while an empty room has no human
-    // claims and cannot resolve to a human win. A forfeit still stands (you may
-    // always concede). Unranked practice keeps forcedWinner — it moves no ELO.
-    const effectiveForcedWinner = ranked ? undefined : forcedWinner;
-    const result = await judgeMatch(roomDbId, roomName, userId, botId, prisma, forfeit, effectiveForcedWinner);
-
-    const recorded = await prisma.$executeRawUnsafe(
-      `INSERT INTO "ArenaMatch" ("id","roomName","userId","botId","winner","verdict","scoreImpact","ranked","categoryId","propositionId")
-       VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8,$9)
-       ON CONFLICT ("roomName") DO NOTHING`,
-      roomName, userId, result.botId, result.winner, result.verdict, result.scoreImpact, ranked, mcCategoryId, mcPropositionId,
-    );
-    // Only the call whose insert landed settles the match. The lookup above
-    // runs seconds before the judge returns, so parallel calls all passed it —
-    // and each then applied its own ELO change: one win, several rating gains.
-    if (recorded === 0) {
-      const [row] = await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`, roomName);
-      if (row) return res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
-    }
-
-    // Training counts toward the daily streak, not just chatting.
-    bumpDailyStreak(userId).catch(() => {});
-
-    // Update the user's arena ELO against a tier-scaled bot rating (tier 1→1200 … tier 5→2000).
-    // RANKED matches only — a win on a custom topic (where the bot may hold an
-    // indefensible stance) moves nothing, which is the whole anti-farm gate.
-    if (ranked) {
-      try {
-        const tier = BOT_TIER[result.botId] ?? 3;
-        const botRating = 1000 + tier * 200;
-        const aeRows = await prisma.$queryRawUnsafe<{ arenaElo: number }[]>(
-          `SELECT "arenaElo" FROM "User" WHERE id = $1`, userId,
-        ).catch(() => [] as any[]);
-        const cur = Number(aeRows[0]?.arenaElo ?? 1200);
-        const { newA } = calcElo(cur, botRating, result.winner === "human");
-        await prisma.$executeRawUnsafe(`UPDATE "User" SET "arenaElo" = $1 WHERE id = $2`, newA, userId);
-        // Stamp the rating either side of this match. This is the ONLY record of
-        // arena rating over time — nothing else stores it — so the curve can only
-        // ever start from the first match after this shipped. Inside the existing
-        // try/catch on purpose: an analytics write must never fail a played match.
-        await prisma.$executeRawUnsafe(
-          `UPDATE "ArenaMatch" SET "arenaEloBefore" = $2, "arenaEloAfter" = $3 WHERE "roomName" = $1`,
-          roomName, cur, newA,
-        );
-      } catch (e) { console.error("[arena elo]", e); }
-    }
-
-    // Keep only the last 5 arena match logs per user — delete messages from older completed rooms
-    const ARENA_LOG_LIMIT = 5;
-    const matchCountRows = await prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(*) as count FROM "ArenaMatch" WHERE "userId" = $1`, userId,
-    );
-    if (Number(matchCountRows[0]?.count ?? 0n) > ARENA_LOG_LIMIT) {
-      await prisma.$executeRawUnsafe(`DELETE FROM "Message" WHERE "roomId" = $1`, roomDbId);
-    }
-
-    // Custom opponents have no entry in the client's static BOTS list, so the
-    // result screen needs the name from here to avoid rendering an unnamed match.
-    let botName: string | null = null;
-    if (!isBuiltinBot(result.botId)) {
-      const b = await prisma.$queryRawUnsafe<{ name: string }[]>(
-        `SELECT name FROM "CustomBot" WHERE id = $1 LIMIT 1`, result.botId);
-      botName = b[0]?.name ?? "Custom opponent";
-    }
-    res.json({ ...result, ranked, botName });
+    if (out.kind === "missing") return res.status(404).json({ error: "Room not found" });
+    res.json(out.payload);
   } catch (e) {
     console.error("[arena-judge]", e);
     res.status(500).json({ error: "Server error" });
   }
 });
+
+type ArenaSettle =
+  | { kind: "settled"; payload: any }
+  | { kind: "unavailable" }
+  | { kind: "missing" };
+
+// ─── Abandoned Training Grounds matches ──────────────────────────────────────
+// Bot matches end only when the player's page calls the judge — at the
+// exchange limit, the clock, the bar, or Forfeit. Close the tab first and the
+// match stayed open forever: for a RANKED match that made walking away the way
+// to never take a loss, the same reflex sweepAbandonedBattleMatches exists to
+// break for Battle Grounds. Same answer here, on the merits, not as a forfeit:
+//   - argued in, then silent for ARENA_ABANDON_SILENCE_MS → judged on the
+//     transcript that exists, by the same settle the player's own call uses;
+//   - never said a word, for ARENA_EMPTY_TTL_MS → removed. Nothing was played,
+//     so there's no result to record — a loss for opening a room would be wrong.
+// A judge outage leaves the match for the next pass.
+const ARENA_ABANDON_SILENCE_MS = 30 * 60_000;     // longer than the longest clock (30 min)
+const ARENA_EMPTY_TTL_MS = 24 * 60 * 60_000;
+// Overridable so scripts/verify-arena.ts can watch a real pass without waiting.
+const ARENA_ABANDON_SWEEP_MS = Number(process.env.ARENA_ABANDON_SWEEP_MS) || 5 * 60_000;
+
+async function sweepAbandonedArenaMatches(): Promise<void> {
+  try {
+    const stale = await prisma.$queryRawUnsafe<{ name: string; id: string; creatorId: string; spoke: boolean; quietMs: number }[]>(
+      `SELECT r.name, r.id, r."creatorId",
+              EXISTS (SELECT 1 FROM "Message" m WHERE m."roomId" = r.id AND m."userId" = r."creatorId") AS spoke,
+              (EXTRACT(EPOCH FROM (NOW() - COALESCE(
+                 (SELECT MAX(m."createdAt") FROM "Message" m WHERE m."roomId" = r.id), r."createdAt"))) * 1000)::float8 AS "quietMs"
+         FROM "Room" r
+        WHERE r."isBotRoom" = true AND r.name LIKE 'arena-%' AND r."creatorId" IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM "ArenaMatch" am WHERE am."roomName" = r.name)
+          AND COALESCE((SELECT MAX(m."createdAt") FROM "Message" m WHERE m."roomId" = r.id), r."createdAt")
+              < NOW() - ($1::int * INTERVAL '1 millisecond')
+        ORDER BY r."createdAt"
+        LIMIT 10`,
+      ARENA_ABANDON_SILENCE_MS,
+    );
+    for (const room of stale) {
+      if (!room.spoke) {
+        if (room.quietMs < ARENA_EMPTY_TTL_MS) continue;
+        // Re-checked in the delete itself, so a first message that lands
+        // between the select and here keeps the room.
+        await prisma.$transaction([
+          prisma.$executeRawUnsafe(
+            `DELETE FROM "Message" WHERE "roomId" = $1
+               AND NOT EXISTS (SELECT 1 FROM "Message" m WHERE m."roomId" = $1 AND m."userId" = $2)`, room.id, room.creatorId),
+          prisma.$executeRawUnsafe(
+            `DELETE FROM "Room" WHERE id = $1
+               AND NOT EXISTS (SELECT 1 FROM "Message" m WHERE m."roomId" = $1)
+               AND NOT EXISTS (SELECT 1 FROM "ArenaMatch" am WHERE am."roomName" = $2)`, room.id, room.name),
+        ]).catch((e) => console.error("[arena abandon] remove", room.name, e));
+        console.log("[arena abandon] removed empty", room.name);
+        continue;
+      }
+      const out = await settleArenaMatch(room.name, room.creatorId, { sweep: true }).catch((e) => {
+        console.error("[arena abandon] settle", room.name, e);
+        return null;
+      });
+      if (out?.kind === "settled") {
+        // A page still open on it (a tab left in the background) shows the result.
+        io.to(room.name).emit("arenaSettled", out.payload);
+        console.log("[arena abandon] judged", room.name);
+      }
+    }
+  } catch (e) { console.error("[sweepAbandonedArenaMatches]", e); }
+}
+
+// Settle a Training Grounds match: judge it, record it once, apply rating and
+// streak. Shared by the player's own judge call and the abandoned-match sweep,
+// so a match nobody comes back to ends the same way one that's finished does.
+//
+// The client's forcedWinner is never taken on trust. It's how the room reports
+// that the proposition bar crossed the match's threshold, and the bar is the
+// server's own number (scoreMatch) — so it's recomputed here, and honoured only
+// if it agrees. Unranked matches used to take it as given: a POST with
+// forcedWinner:"human" on an empty room recorded a win, and every unranked win
+// counts toward the Arena medals.
+async function settleArenaMatch(
+  roomName: string,
+  userId: string,
+  opts: { forfeit?: boolean; forcedWinner?: "human" | "bot"; sweep?: boolean } = {},
+): Promise<ArenaSettle> {
+  const roomRows = await prisma.$queryRawUnsafe<{ id: string; botId: string | null; matchConfig: string | null }[]>(
+    `SELECT id, "botId", "matchConfig" FROM "Room" WHERE name = $1 LIMIT 1`,
+    roomName,
+  );
+  if (roomRows.length === 0) return { kind: "missing" };
+
+  const existing = await prisma.$queryRawUnsafe<any[]>(
+    `SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`,
+    roomName,
+  );
+  if (existing.length > 0) return { kind: "settled", payload: arenaRowPayload(existing[0]) };
+  const roomDbId = roomRows[0].id;
+  const botId = roomRows[0].botId ?? roomName.replace("arena-", "").split("-")[0];
+  if (!botId) return { kind: "missing" };
+  // Ranked was decided at room creation (server-authoritative): true only for a
+  // vetted live claim. Unranked practice never touches ELO or the leaderboard.
+  let ranked = false;
+  let mcPropositionId: string | null = null;
+  let threshold: number | null = null;
+  try {
+    const mc = JSON.parse(roomRows[0].matchConfig ?? "{}");
+    ranked = !!mc.ranked;
+    // Denormalised onto the match row so the category survives room deletion,
+    // which destroys matchConfig and leaves this row orphaned.
+    mcPropositionId = typeof mc.propositionId === "string" ? mc.propositionId : null;
+    if (mc.type === "proposition") threshold = parseWinCondition(JSON.stringify(mc)).threshold ?? null;
+  } catch { /* unranked */ }
+  let mcCategoryId: string | null = null;
+  if (mcPropositionId) {
+    const pr = await prisma.$queryRawUnsafe<{ categoryId: string }[]>(
+      `SELECT "categoryId" FROM "Proposition" WHERE id = $1 LIMIT 1`, mcPropositionId,
+    ).catch(() => [] as any[]);
+    mcCategoryId = pr[0]?.categoryId ?? null;
+  }
+
+  // The outcome reflects the transcript, never the client's word. A forcedWinner
+  // stands only when the server's own bar agrees that it crossed this match's
+  // threshold (an honest crossing always does — it's the number the room
+  // read). Otherwise it's dropped and judgeMatch decides on the scored-claim
+  // rubric, which an empty room can't win. A forfeit always stands: you may
+  // concede.
+  let verifiedWinner: "human" | "bot" | undefined;
+  if (opts.forcedWinner && threshold != null) {
+    const score = await scoreMatch(roomDbId, botId, prisma).catch(() => 50);
+    if (opts.forcedWinner === "human" && score >= threshold) verifiedWinner = "human";
+    if (opts.forcedWinner === "bot" && score <= 100 - threshold) verifiedWinner = "bot";
+  }
+  let result: Awaited<ReturnType<typeof judgeMatch>>;
+  try {
+    result = await judgeMatch(roomDbId, roomName, userId, botId, prisma, !!opts.forfeit, verifiedWinner);
+  } catch (e) {
+    if (e instanceof JudgeUnavailableError) return { kind: "unavailable" };
+    throw e;
+  }
+
+  const recorded = await prisma.$executeRawUnsafe(
+    `INSERT INTO "ArenaMatch" ("id","roomName","userId","botId","winner","verdict","scoreImpact","ranked","categoryId","propositionId")
+     VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT ("roomName") DO NOTHING`,
+    roomName, userId, result.botId, result.winner, result.verdict, result.scoreImpact, ranked, mcCategoryId, mcPropositionId,
+  );
+  // Only the call whose insert landed settles the match. The lookup above
+  // runs seconds before the judge returns, so parallel calls all passed it —
+  // and each then applied its own ELO change: one win, several rating gains.
+  if (recorded === 0) {
+    const [row] = await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`, roomName);
+    if (row) return { kind: "settled", payload: arenaRowPayload(row) };
+  }
+
+  // Training counts toward the daily streak, not just chatting — when the
+  // player finished it. A sweep settling it later would credit whatever day
+  // the sweep happened to run on.
+  if (!opts.sweep) bumpDailyStreak(userId).catch(() => {});
+
+  // Update the user's arena ELO against a tier-scaled bot rating (tier 1→1200 … tier 5→2000).
+  // RANKED matches only — a win on a custom topic (where the bot may hold an
+  // indefensible stance) moves nothing, which is the whole anti-farm gate.
+  if (ranked) {
+    try {
+      const tier = BOT_TIER[result.botId] ?? 3;
+      const botRating = 1000 + tier * 200;
+      // Read and write under a row lock: two ranked matches finishing together
+      // (two tabs, or the sweep settling one while the player finishes another)
+      // each read the same rating, and the second write erased the first.
+      const { cur, newA } = await prisma.$transaction(async (tx) => {
+        const aeRows = await tx.$queryRawUnsafe<{ arenaElo: number }[]>(
+          `SELECT "arenaElo" FROM "User" WHERE id = $1 FOR UPDATE`, userId,
+        );
+        const cur = Number(aeRows[0]?.arenaElo ?? 1200);
+        const { newA } = calcElo(cur, botRating, result.winner === "human");
+        await tx.$executeRawUnsafe(`UPDATE "User" SET "arenaElo" = $1 WHERE id = $2`, newA, userId);
+        return { cur, newA };
+      });
+      // Stamp the rating either side of this match. This is the ONLY record of
+      // arena rating over time — nothing else stores it — so the curve can only
+      // ever start from the first match after this shipped. Inside the existing
+      // try/catch on purpose: an analytics write must never fail a played match.
+      await prisma.$executeRawUnsafe(
+        `UPDATE "ArenaMatch" SET "arenaEloBefore" = $2, "arenaEloAfter" = $3 WHERE "roomName" = $1`,
+        roomName, cur, newA,
+      );
+    } catch (e) { console.error("[arena elo]", e); }
+  }
+
+  // Keep transcripts for the user's last 5 matches. This used to delete the
+  // messages of the match that had JUST been judged, whenever the user had
+  // more than 5 — so from a user's 6th match on, every transcript vanished at
+  // the result screen, and the coach and review below it had nothing to read.
+  // It's the older rooms, past the newest five, that get pruned.
+  const ARENA_LOG_LIMIT = 5;
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM "Message" WHERE "roomId" IN (
+       SELECT r.id FROM "ArenaMatch" am JOIN "Room" r ON r.name = am."roomName"
+        WHERE am."userId" = $1
+        ORDER BY am."createdAt" DESC
+        OFFSET $2)`,
+    userId, ARENA_LOG_LIMIT,
+  ).catch((e) => console.error("[arena prune]", e));
+
+  // Custom opponents have no entry in the client's static BOTS list, so the
+  // result screen needs the name from here to avoid rendering an unnamed match.
+  let botName: string | null = null;
+  if (!isBuiltinBot(result.botId)) {
+    const b = await prisma.$queryRawUnsafe<{ name: string }[]>(
+      `SELECT name FROM "CustomBot" WHERE id = $1 LIMIT 1`, result.botId);
+    botName = b[0]?.name ?? "Custom opponent";
+  }
+  return { kind: "settled", payload: { ...result, ranked, botName } };
+}
 
 // Build the full profile payload (stats, medals, rubric averages) for a user.
 // `includePrivate` controls whether account fields (email) are returned.
@@ -7005,10 +7172,22 @@ async function buildProfilePayload(
        FROM "ArenaMatch" WHERE "userId" = $1`,
       uid,
     ).catch(() => [{ wins: 0n, losses: 0n, bonus: 0 }]),
-    prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(DISTINCT "botId") AS count FROM "ArenaMatch" WHERE "userId" = $1 AND "winner" = 'human'`,
-      uid,
-    ).catch(() => [{ count: 0n }]),
+    // Medal counts. "Bot Slayer" is about the curated roster ("beat every arena
+    // bot" = BOT_IDS.length), but counted every distinct bot id — so ten custom
+    // pushovers you wrote yourself filled it. And the win and win-rate medals
+    // count practice matches, except those against an opponent you authored:
+    // that persona and its tier are yours to set, the same reason those wins
+    // never feed the Grounds Score.
+    prisma.$queryRawUnsafe<{ count: bigint; wins: bigint; matches: bigint }[]>(
+      `SELECT
+         COUNT(DISTINCT CASE WHEN am."winner" = 'human' AND am."botId" = ANY($2::text[]) THEN am."botId" END) AS count,
+         COUNT(*) FILTER (WHERE am."winner" = 'human') AS wins,
+         COUNT(*) AS matches
+       FROM "ArenaMatch" am
+       WHERE am."userId" = $1
+         AND NOT EXISTS (SELECT 1 FROM "CustomBot" cb WHERE cb.id = am."botId" AND cb."ownerId" = $1)`,
+      uid, BOT_IDS,
+    ).catch(() => [{ count: 0n, wins: 0n, matches: 0n }]),
     prisma.$queryRawUnsafe<{ count: bigint }[]>(
       `SELECT COUNT(*) AS count FROM "TeamMatch"
        WHERE status = 'complete' AND (
@@ -7074,8 +7253,8 @@ async function buildProfilePayload(
   const accountAgeDays = Math.floor((Date.now() - new Date(user.createdAt).getTime()) / 86400000);
   const medalStats: MedalStats = {
     elo,
-    arenaWins,
-    arenaMatches: arenaWins + arenaLosses,
+    arenaWins: Number((botsRows[0] as any)?.wins ?? 0),
+    arenaMatches: Number((botsRows[0] as any)?.matches ?? 0),
     botsDefeated: Number((botsRows[0] as any)?.count ?? 0),
     totalBots: BOT_IDS.length,
     longestStreak,
@@ -8268,7 +8447,21 @@ app.post("/api/bot-rooms", createLimiter, async (req, res) => {
     // unranked practice that earns no ELO. This is the anti-farm gate: you can no
     // longer deal a bot an indefensible custom stance and bank a ranked win. The
     // server is the authority — the client's flag is never trusted.
-    const wc: any = { ...(winCondition as any) };
+    // Only the fields a bot match uses, within the ranges the setup screen
+    // offers. The raw body used to be stored as the match config: a proposition
+    // threshold of 1 ended the match on the first scored message, and anything
+    // else in the body (ranked, customBotId…) rode along until overwritten.
+    const rawWc: any = winCondition && typeof winCondition === "object" ? winCondition : {};
+    const parsedWc = parseWinCondition(JSON.stringify(rawWc));
+    const wc: any = parsedWc.type === "proposition"
+      ? { type: "proposition", threshold: Math.min(90, Math.max(60, parsedWc.threshold ?? 70)) }
+      : parsedWc.type === "time"
+        ? { type: "time", minutes: Math.min(30, Math.max(3, parsedWc.minutes ?? 5)) }
+        : { type: "exchanges", limit: Math.min(30, Math.max(3, parsedWc.limit ?? 10)) };
+    if (typeof rawWc.topic === "string" && rawWc.topic.trim()) wc.topic = rawWc.topic.trim().slice(0, 300);
+    if (rawWc.stance === "affirmative" || rawWc.stance === "negative") wc.stance = rawWc.stance;
+    if (rawWc.botFirst === true) wc.botFirst = true;
+    if (typeof rawWc.propositionId === "string" && rawWc.propositionId) wc.propositionId = rawWc.propositionId;
     let liveClaim: { id: string; text: string } | null = null;
     if (typeof wc.propositionId === "string" && wc.propositionId) {
       const rows = await prisma.$queryRawUnsafe<{ id: string; text: string }[]>(
@@ -10315,6 +10508,7 @@ async function start() {
   // holds the process open. Runs once at boot to clear anything already stranded.
   sweepAbandonedBattleMatches().catch(() => {});
   setInterval(() => { sweepAbandonedBattleMatches().catch(() => {}); }, BG_ABANDON_SWEEP_MS).unref?.();
+  setInterval(() => { sweepAbandonedArenaMatches().catch(() => {}); }, ARENA_ABANDON_SWEEP_MS).unref?.();
 
   httpServer.listen(PORT, () => {
     console.log(`Server listening on port ${PORT}`);
