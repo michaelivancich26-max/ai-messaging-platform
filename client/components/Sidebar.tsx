@@ -149,7 +149,7 @@ export default function Sidebar({ activeRoomName, onBrowseClick, mobileOpen, onM
             // Hide match rooms — arena bot rooms (`arena-*`) and rapid/competitive
             // rooms (`comp-*`), and tournament bracket matches (`trn-*`); they're
             // joined memberships but not Common Grounds.
-            const visibleRooms = rooms.filter(r => !r.name.startsWith("arena-") && !r.name.startsWith("comp-") && !r.name.startsWith("trn-"));
+            const visibleRooms = rooms.filter(r => !r.name.startsWith("arena-") && !r.name.startsWith("comp-") && !r.name.startsWith("trn-") && !r.name.startsWith("dm-"));
             return (
             <ul className="mt-0.5">
               {visibleRooms.length === 0 ? (

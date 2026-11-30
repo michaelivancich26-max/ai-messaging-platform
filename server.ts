@@ -2858,9 +2858,12 @@ app.get("/api/lobby", async (req, res) => {
     // `comp-q*`) and arena bot rooms (`arena-*`) — create a RoomMember per
     // participant, but they are not Common Grounds rooms and must not surface in
     // the lobby's joined-rooms sidebar. Mirror the /api/rooms/browse filter.
+    // Nor DMs: they're listed separately (`dms`), but accepting a DM invite
+    // makes a membership, so a DM also showed up here under its raw
+    // "dm-<id>-<id>" name.
     const rooms = (memberships as any[])
       .map((m: any) => m.room)
-      .filter((r: any) => r && !isMatchRoomName(r.name) && !r.name.startsWith("arena-"));
+      .filter((r: any) => r && !r.isDM && !isMatchRoomName(r.name) && !r.name.startsWith("arena-"));
     res.json({ rooms, dms, users });
   } catch {
     res.status(500).json({ error: "Failed to load lobby" });

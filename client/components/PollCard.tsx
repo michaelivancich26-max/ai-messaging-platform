@@ -113,8 +113,9 @@ export default function PollCard({ poll, currentUserId, canClose, onVote, onClos
 
       <p className="mt-2.5 text-[11px] text-gray-500 dark:text-gray-400">
         {totalVotes} {totalVotes === 1 ? "vote" : "votes"}
-        {!isClosed && !myVote && " · tap to vote"}
-        {!isClosed && myVote && " · tap another option to change"}
+        {canVote && !myVote && " · tap to vote"}
+        {canVote && myVote && " · tap another option to change"}
+        {readOnly && !isClosed && " · spectators see results only"}
       </p>
     </div>
   );
