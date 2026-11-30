@@ -20,9 +20,11 @@ interface Props {
   onSetPosition: (pos: string) => void;
   onSetDebateMode?: (mode: "open" | "structured") => void;
   onDetailsClick?: () => void;
+  /** A fishbowl spectator: sees the sides, doesn't take one. */
+  readOnly?: boolean;
 }
 
-export default function DebateHeader({ proposition, stances, positions, myPosition, credibilityScores, debateTurn, isOwner, isAdmin, isOpinionated, stanceCooldown, myLastSwitchedAt, onSetPosition, onSetDebateMode, onDetailsClick }: Props) {
+export default function DebateHeader({ proposition, stances, positions, myPosition, credibilityScores, debateTurn, isOwner, isAdmin, isOpinionated, stanceCooldown, myLastSwitchedAt, onSetPosition, onSetDebateMode, onDetailsClick, readOnly = false }: Props) {
   const [collapsed, setCollapsed] = useState(true);
 
   const stanceScores: Record<string, number> = {};
@@ -143,6 +145,9 @@ export default function DebateHeader({ proposition, stances, positions, myPositi
         </div>
 
         {/* Position picker */}
+        {readOnly ? (
+          <p className="text-[11px] text-gray-500 dark:text-gray-400">You&apos;re spectating — take a seat to pick a side.</p>
+        ) : (
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-[11px] text-gray-500 dark:text-gray-400 shrink-0">Your stance:</span>
           {cooldownRemaining > 0 && (
@@ -208,6 +213,7 @@ export default function DebateHeader({ proposition, stances, positions, myPositi
             </button>
           )}
         </div>
+        )}
       </div>
     </div>
   );

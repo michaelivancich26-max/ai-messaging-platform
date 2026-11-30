@@ -16,10 +16,13 @@ interface Props {
   canClose: boolean;
   onVote: (pollId: string, option: string) => void;
   onClose: (pollId: string) => void;
+  /** Results only — a fishbowl spectator watches the poll but doesn't vote. */
+  readOnly?: boolean;
 }
 
-export default function PollCard({ poll, currentUserId, canClose, onVote, onClose }: Props) {
+export default function PollCard({ poll, currentUserId, canClose, onVote, onClose, readOnly = false }: Props) {
   const isClosed = !!poll.closedAt;
+  const canVote = !isClosed && !readOnly;
   const myVote = poll.votes.find(v => v.userId === currentUserId)?.option ?? null;
   const totalVotes = poll.votes.length;
 
@@ -70,8 +73,9 @@ export default function PollCard({ poll, currentUserId, canClose, onVote, onClos
           return (
             <li key={opt}>
               <button
-                onClick={() => !isClosed && onVote(poll.id, opt)}
-                disabled={isClosed}
+                onClick={() => canVote && onVote(poll.id, opt)}
+                disabled={!canVote}
+                title={readOnly && !isClosed ? "Spectators see the results but don't vote" : undefined}
                 className={`relative w-full overflow-hidden rounded-lg border text-left transition-colors
                   ${isMyVote
                     ? "border-brand-green bg-emerald-50 dark:bg-emerald-950/30"

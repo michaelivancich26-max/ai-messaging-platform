@@ -638,7 +638,11 @@ function presentSideMembers(roomName: string, arena: string, side: string): stri
   if (present.size === 0) {
     present = new Set(Array.from(presence.get(roomName)?.values() ?? []).map(m => m.userId));
   }
-  return Array.from(present).filter(uid => pos.get(uid)?.position === side);
+  // A fishbowl spectator isn't on a side, whatever position they once held:
+  // counting them raised the majority a side needed to pass its own turn.
+  const spectators = new Set(Array.from(presence.get(roomName)?.values() ?? [])
+    .filter((m: any) => m.role === "SPECTATOR").map(m => m.userId));
+  return Array.from(present).filter(uid => !spectators.has(uid) && pos.get(uid)?.position === side);
 }
 
 function broadcastPresence(roomId: string) {
@@ -653,7 +657,53 @@ async function getFishbowlRole(userId: string, roomId: string): Promise<string> 
       `SELECT "role" FROM "RoomMember" WHERE "userId" = $1 AND "roomId" = $2`, userId, roomId
     );
     return rows[0]?.role ?? "SPECTATOR";
-  } catch { return "PARTICIPANT"; }
+  // Fail closed. A database hiccup used to seat everyone who asked.
+  } catch { return "SPECTATOR"; }
+}
+
+// In a fishbowl room, a spectator watches: no messages (sendMessage), and —
+// what this gates — no stake in how the debate runs. Spectators could take a
+// side, claim the floor (then, unable to speak, hold it until a moderator
+// stepped in), vote to pass a side's turn, vote in and create polls including
+// "Should this debate be structured?", challenge debaters' claims, and branch
+// sub-debates and side chats. Nothing for rooms that aren't fishbowls.
+async function isFishbowlSpectator(userId: string, room: { id: string } | null | undefined): Promise<boolean> {
+  if (!room) return false;
+  const rows = await prisma.$queryRawUnsafe<{ isFishbowl: boolean | null }[]>(
+    `SELECT "isFishbowl" FROM "Room" WHERE id = $1`, room.id,
+  ).catch(() => [] as { isFishbowl: boolean | null }[]);
+  if (!rows[0]?.isFishbowl) return false;
+  return (await getFishbowlRole(userId, room.id)) === "SPECTATOR";
+}
+const SPECTATOR_WATCHES = "You're spectating — request a seat to take part.";
+
+// Seat changes are count-then-write; this serialises them per room so two
+// joiners (or two grants) can't both take the last seat.
+const seatLockKey = (roomId: string) => `fishbowl-seats:${roomId}`;
+
+// A seat taken away takes its standing in the debate with it: their side, any
+// pass-turn vote, and the floor if they hold it — a spectator holding the floor
+// can't speak, so the side's turn would sit there until a moderator forced it.
+async function clearDebateStanding(roomName: string, roomDbId: string, userId: string): Promise<void> {
+  debatePositions.get(roomName)?.delete(userId);
+  const channelIds = (await prisma.channel.findMany({ where: { roomId: roomDbId }, select: { id: true } }).catch(() => [])).map((c) => c.id);
+  for (const ch of channelIds) channelPositions.get(ch)?.delete(userId);
+  await prisma.$executeRawUnsafe(`DELETE FROM "UserPosition" WHERE "userId" = $1 AND "roomId" = $2`, userId, roomDbId).catch(() => {});
+  if (channelIds.length) {
+    await prisma.$executeRawUnsafe(`DELETE FROM "ChannelPosition" WHERE "userId" = $1 AND "channelId" = ANY($2::text[])`, userId, channelIds).catch(() => {});
+  }
+  io.to(roomName).emit("positionCleared", { userId, channelIds });
+
+  for (const arena of [roomName, ...channelIds]) {
+    passTurnVotes.get(arena)?.delete(userId);
+    const turn = debateTurns.get(arena);
+    if (turn?.mode === "structured" && turn.currentSpeakerId === userId) {
+      const released: DebateTurnState = { ...turn, currentSpeakerId: null, currentSpeakerName: null };
+      debateTurns.set(arena, released);
+      persistTurn(arena, released);
+      io.to(arena === roomName ? roomName : `channel:${arena}`).emit("debateTurnUpdate", { ...released, channelId: arena });
+    }
+  }
 }
 
 function leavePresence(socketId: string, exceptRoomId?: string) {
@@ -1427,17 +1477,26 @@ io.on("connection", (socket) => {
       if (!(await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false))) {
         socket.emit("error", { message: "Only moderators can grant seats." }); return;
       }
+      if (!(room as any).isFishbowl) return;   // seats are a fishbowl thing
       const fishbowlSeats = (room as any).fishbowlSeats ?? 4;
-      const countRows = await prisma.$queryRawUnsafe<{ count: string }[]>(
-        `SELECT COUNT(*)::text as count FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id
-      );
-      if (parseInt(countRows[0]?.count ?? "0") >= fishbowlSeats) {
-        socket.emit("error", { message: "No seats available." }); return;
-      }
-      await prisma.$executeRawUnsafe(
-        `UPDATE "RoomMember" SET "role" = 'PARTICIPANT' WHERE "userId" = $1 AND "roomId" = $2`,
-        targetUserId, room.id
-      );
+      // Count and seat under one per-room lock: two grants (or a grant and a
+      // join) for the last seat used to both pass the count. And only a
+      // spectator who is actually a member can be seated — a grant to anyone
+      // else changed no row but still told them they had a seat.
+      const outcome = await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, seatLockKey(room.id));
+        const countRows = await tx.$queryRawUnsafe<{ count: string }[]>(
+          `SELECT COUNT(*)::text as count FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id
+        );
+        if (parseInt(countRows[0]?.count ?? "0") >= fishbowlSeats) return "full";
+        const seated = await tx.$executeRawUnsafe(
+          `UPDATE "RoomMember" SET "role" = 'PARTICIPANT' WHERE "userId" = $1 AND "roomId" = $2 AND "role" = 'SPECTATOR'`,
+          targetUserId, room.id
+        );
+        return seated === 1 ? "seated" : "not-spectator";
+      });
+      if (outcome === "full") { socket.emit("error", { message: "No seats available." }); return; }
+      if (outcome !== "seated") { socket.emit("error", { message: "That person isn't a spectator here." }); return; }
       const members = presence.get(roomId);
       if (members) {
         for (const [sid, info] of members.entries()) {
@@ -1466,16 +1525,22 @@ io.on("connection", (socket) => {
       if (!revokeIsOwnerAdmin && (targetUserId === room.creatorId || await isRoomModerator(targetUserId, room.id))) {
         socket.emit("error", { message: "You can't change another moderator's seat." }); return;
       }
-      await prisma.$executeRawUnsafe(
-        `UPDATE "RoomMember" SET "role" = 'SPECTATOR' WHERE "userId" = $1 AND "roomId" = $2`,
+      // Seats are a fishbowl thing. Elsewhere a "revoke" would only have wiped
+      // someone's side without making them a spectator of anything.
+      if (!(room as any).isFishbowl) return;
+      const unseated = await prisma.$executeRawUnsafe(
+        `UPDATE "RoomMember" SET "role" = 'SPECTATOR' WHERE "userId" = $1 AND "roomId" = $2 AND "role" = 'PARTICIPANT'`,
         targetUserId, room.id
       );
+      if (unseated !== 1) return;
       const members = presence.get(roomId);
       if (members) {
         for (const [sid, info] of members.entries()) {
           if (info.userId === targetUserId) members.set(sid, { ...info, role: "SPECTATOR" });
         }
       }
+      // Their side, pass vote and — if they hold it — the floor go with the seat.
+      await clearDebateStanding(room.name, room.id, targetUserId);
       const targetSockets = userSockets.get(targetUserId);
       if (targetSockets) {
         for (const sid of targetSockets) io.to(sid).emit("fishbowlRole", "SPECTATOR");
@@ -2023,6 +2088,7 @@ io.on("connection", (socket) => {
       // closed by its creator as "Should this debate be structured?", it
       // switched that channel's mode.
       if (channelId && !(await channelInRoom(channelId, room.id))) return;
+      if (await isFishbowlSpectator(userId, room)) { socket.emit("error", { message: SPECTATOR_WATCHES }); return; }
       const poll = await (prisma as any).poll.create({
         data: { roomId: room.id, channelId: channelId ?? null, question: question.trim().slice(0, 200), options: options.map((o: string) => o.trim().slice(0, 100)).filter(Boolean).slice(0, 4), createdBy: userId },
         include: { votes: true },
@@ -2048,6 +2114,10 @@ io.on("connection", (socket) => {
       if (target.closedAt) { socket.emit("error", { message: "This poll is closed." }); return; }
       const room = await prisma.room.findUnique({ where: { id: target.roomId } });
       if (!room || !(await userMayAccessRoom(userId, socket.rooms, room as any))) return;
+      // One of the poll's own options. Any string was stored and tallied — and
+      // closePoll's "structured?" tally reads these.
+      if (typeof option !== "string" || !Array.isArray(target.options) || !target.options.includes(option)) return;
+      if (await isFishbowlSpectator(userId, room)) { socket.emit("error", { message: SPECTATOR_WATCHES }); return; }
       await (prisma as any).pollVote.upsert({
         where: { pollId_userId: { pollId, userId } },
         update: { option },
@@ -2209,6 +2279,8 @@ io.on("connection", (socket) => {
       // challenge re-runs the judge on one side's claim — a vote on the outcome.
       const match = isMatchRoomName(claimRoom.name) ? await matchContext(claimRoom.id) : null;
       if (match && match.participants.length && !match.participants.includes(socketUser.id)) return;
+      // The same in a fishbowl: the seated debate is the debaters' to contest.
+      if (await isFishbowlSpectator(socketUser.id, claimRoom)) { socket.emit("error", { message: SPECTATOR_WATCHES }); return; }
 
       // Broadcast where the claim lives — the payload's target let the verdict
       // (and its reasoning, i.e. the claim's content) be sent into any room.
@@ -2294,9 +2366,10 @@ io.on("connection", (socket) => {
       // channels: a position set on any channel id took over that channel's
       // structured debate — arenaPositions then reads only the channel map.
       if (!roomId || !socket.rooms.has(roomId)) return;
-      if (channelId) {
-        const r = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
-        if (!r || !(await channelInRoom(channelId, r.id))) return;
+      const posRoom = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+      if (channelId && (!posRoom || !(await channelInRoom(channelId, posRoom.id)))) return;
+      if (await isFishbowlSpectator(socketUser.id, posRoom)) {
+        socket.emit("error", { message: SPECTATOR_WATCHES }); return;
       }
       if (channelId) {
         if (!channelPositions.has(channelId)) channelPositions.set(channelId, new Map());
@@ -2469,9 +2542,11 @@ io.on("connection", (socket) => {
       // You take the floor in a room you're in (joinRoom gated your entry), in
       // one of ITS channels — not any channel id you can name.
       if (!socket.rooms.has(roomId)) return;
-      if (channelId) {
-        const r = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
-        if (!r || !(await channelInRoom(channelId, r.id))) return;
+      const floorRoom = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+      if (channelId && (!floorRoom || !(await channelInRoom(channelId, floorRoom.id)))) return;
+      // A spectator can't speak, so holding the floor would only stall the side.
+      if (await isFishbowlSpectator(socketUser.id, floorRoom)) {
+        socket.emit("error", { message: SPECTATOR_WATCHES }); return;
       }
       const arena = channelId ?? roomId;
       const turn = debateTurns.get(arena);
@@ -2531,7 +2606,12 @@ io.on("connection", (socket) => {
       }
 
       const pos = arenaPositions(roomId, arena);
-      const userSide = pos?.get(socketUser.id)?.position;
+      // A fishbowl spectator has no side to vote for, whatever position they
+      // held before losing their seat; a spectating moderator can still force
+      // the turn below.
+      const passRoom = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+      const spectating = await isFishbowlSpectator(socketUser.id, passRoom);
+      const userSide = spectating ? undefined : pos?.get(socketUser.id)?.position;
 
       // On the current side → this is a VOTE. The side passes only by majority, so
       // a single debater (even the room owner, when they're debating this side)
@@ -2560,7 +2640,7 @@ io.on("connection", (socket) => {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (room && await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false)) { advance(); return; }
-      socket.emit("error", { message: `Only a ${turn.currentSide} participant can vote to pass the turn.` });
+      socket.emit("error", { message: spectating ? SPECTATOR_WATCHES : `Only a ${turn.currentSide} participant can vote to pass the turn.` });
     } catch (err) {
       console.error("[passTurn]", err);
     }
@@ -2814,19 +2894,29 @@ app.post("/api/rooms/:name/join", async (req, res) => {
 
     let role = "PARTICIPANT";
     if (!existing) {
-      if ((room as any).isFishbowl && room.creatorId !== userId) {
-        const countRows = await prisma.$queryRawUnsafe<{ count: string }[]>(
-          `SELECT COUNT(*)::text as count FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id
+      const fishbowl = !!(room as any).isFishbowl && room.creatorId !== userId;
+      // Count and insert under the room's seat lock, with the role set in the
+      // insert itself. Count-then-create let simultaneous joiners all take the
+      // last seat, and creating as PARTICIPANT before demoting left a window
+      // where an overflow joiner was seated.
+      role = await prisma.$transaction(async (tx) => {
+        let r = "PARTICIPANT";
+        if (fishbowl) {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, seatLockKey(room.id));
+          const countRows = await tx.$queryRawUnsafe<{ count: string }[]>(
+            `SELECT COUNT(*)::text as count FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id
+          );
+          const seats = (room as any).fishbowlSeats ?? 4;
+          r = parseInt(countRows[0]?.count ?? "0") < seats ? "PARTICIPANT" : "SPECTATOR";
+        }
+        await tx.$executeRawUnsafe(
+          `INSERT INTO "RoomMember" (id, "userId", "roomId", "role") VALUES (gen_random_uuid()::text, $1, $2, $3)
+           ON CONFLICT ("userId", "roomId") DO NOTHING`, userId, room.id, r,
         );
-        const seats = (room as any).fishbowlSeats ?? 4;
-        role = parseInt(countRows[0]?.count ?? "0") < seats ? "PARTICIPANT" : "SPECTATOR";
-      }
-      await prisma.roomMember.create({ data: { userId, roomId: room.id } } as any);
-      if (role === "SPECTATOR") {
-        await prisma.$executeRawUnsafe(
-          `UPDATE "RoomMember" SET "role" = 'SPECTATOR' WHERE "userId" = $1 AND "roomId" = $2`, userId, room.id
-        );
-      }
+        const [row] = await tx.$queryRawUnsafe<{ role: string }[]>(
+          `SELECT "role" FROM "RoomMember" WHERE "userId" = $1 AND "roomId" = $2`, userId, room.id);
+        return row?.role ?? r;
+      });
     } else {
       role = (existing as any).role ?? "PARTICIPANT";
     }
@@ -8832,6 +8922,8 @@ app.post("/api/rooms/:name/sub-debates", async (req, res) => {
     if (room.isPrivate && !(await restUserInRoom(userId, room))) {
       return res.status(403).json({ error: "Unauthorized" });
     }
+    // A participant action, as above — which a fishbowl spectator isn't.
+    if (await isFishbowlSpectator(userId, room)) return res.status(403).json({ error: SPECTATOR_WATCHES });
     const count = await (prisma as any).channel.count({ where: { roomId: room.id } });
     const channel = await (prisma as any).channel.create({
       data: {
@@ -8869,6 +8961,8 @@ app.post("/api/rooms/:name/channels/:id/sidebar", async (req, res) => {
     if (room.isPrivate && !(await restUserInRoom(userId, room))) {
       return res.status(403).json({ error: "Unauthorized" });
     }
+    // Side chats are for the seated debaters; spectators have their own chat.
+    if (await isFishbowlSpectator(userId, room)) return res.status(403).json({ error: SPECTATOR_WATCHES });
     const parentChannel = await prisma.channel.findUnique({ where: { id: req.params.id } });
     if (!parentChannel || parentChannel.roomId !== room.id) return res.status(404).json({ error: "Channel not found" });
 

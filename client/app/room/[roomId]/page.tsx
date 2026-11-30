@@ -192,6 +192,9 @@ export default function RoomPage() {
   // that gives no owner powers there — the server refuses them — so none show.
   const isOwner = roomMeta?.creatorId === userId && !isMatchRoomName(roomId);
   const isModerator = moderatorIds.includes(userId);
+  // A fishbowl spectator watches: no side, no floor, no votes, no challenges,
+  // no branching (the server refuses each). Only sending was hidden before.
+  const fishbowlSpectator = !!(roomMeta as any)?.isFishbowl && myFishbowlRole === "SPECTATOR";
   // Moderation applies to regular debate rooms, not DMs or match rooms (arena/comp/trn).
   const isModeratableRoom = !roomId.startsWith("dm-") && !roomId.startsWith("arena-") && !isMatchRoomName(roomId);
   const canModerate = isModeratableRoom && (isOwner || isAdmin || isModerator);
@@ -302,6 +305,20 @@ export default function RoomPage() {
       setPositions(prev => ({ ...prev, ...map }));
       const mine = entries.find(e => e.userId === userId);
       if (mine) setMyPosition(mine.position);
+    });
+    // Someone lost their seat in a fishbowl: their side goes with it. The
+    // position events above only ever add, so this one removes.
+    socket.on("positionCleared", ({ userId: uid, channelIds }: { userId: string; channelIds?: string[] }) => {
+      setPositions(prev => { if (!prev[uid]) return prev; const next = { ...prev }; delete next[uid]; return next; });
+      setChannelPositions(prev => {
+        let changed = false;
+        const next = { ...prev };
+        for (const ch of channelIds ?? []) {
+          if (next[ch]?.[uid]) { next[ch] = { ...next[ch] }; delete next[ch][uid]; changed = true; }
+        }
+        return changed ? next : prev;
+      });
+      if (uid === userIdRef.current) setMyPosition(null);
     });
     socket.on("debateTurnUpdate", (turn: DebateTurnState & { channelId?: string }) => {
       // Turn state is per-channel now. Ignore any update that isn't for the channel
@@ -597,6 +614,7 @@ export default function RoomPage() {
       socket.off("credibilityUpdate");
       socket.off("positionUpdate");
       socket.off("debatePositions");
+      socket.off("positionCleared");
       socket.off("debateTurnUpdate");
       socket.off("roomDefaultMode");
       socket.off("passVoteUpdate");
@@ -1774,6 +1792,7 @@ export default function RoomPage() {
           myLastSwitchedAt={myLastSwitchedAt}
           onSetPosition={setDebatePosition}
           onDetailsClick={() => setScorePanelOpen(true)}
+          readOnly={fishbowlSpectator}
         />
       )}
 
@@ -2353,9 +2372,9 @@ export default function RoomPage() {
               ) : (
               <ChatWindow messages={messages} currentUsername={username} currentUserId={userId} isAdmin={isAdmin} messageRefs={messageRefs} streamingMsgs={streamingMsgs} claims={claims} credibilityScores={credibilityScores} positions={activePositions} stances={activeStances}
                 onStakeClaim={isOpinionated || isCompetitiveRoom ? undefined : stakeClaim}
-                onChallengeClaim={isOpinionated || (isCompetitiveRoom && (isSpectator || !myStanceInMatch || matchState !== "active")) ? undefined : challengeClaim}
+                onChallengeClaim={isOpinionated || fishbowlSpectator || (isCompetitiveRoom && (isSpectator || !myStanceInMatch || matchState !== "active")) ? undefined : challengeClaim}
                 onUserClick={(uid, uname) => setProfileModal({ userId: uid, username: uname })}
-                onSubDebate={isCompetitiveRoom ? undefined : (msgId, content) => setSubDebateModal({ messageId: msgId, content })}
+                onSubDebate={isCompetitiveRoom || fishbowlSpectator ? undefined : (msgId, content) => setSubDebateModal({ messageId: msgId, content })}
                 onReact={handleReact}
                 onEdit={isCompetitiveRoom ? undefined : handleEditMessage}
                 onDelete={isCompetitiveRoom && !isAdmin ? undefined : handleDeleteMessage} />
@@ -2389,7 +2408,7 @@ export default function RoomPage() {
       })()}
 
       {/* Poll suggestion banner — group rooms only */}
-      {pollSuggestion && !isCompetitiveRoom && (
+      {pollSuggestion && !isCompetitiveRoom && !fishbowlSpectator && (
         <PollBanner
           suggestion={pollSuggestion}
           onDismiss={() => setPollSuggestion(null)}
@@ -2408,6 +2427,7 @@ export default function RoomPage() {
               canClose={isOwner || isAdmin || poll.createdBy === userId}
               onVote={votePoll}
               onClose={closePoll}
+              readOnly={fishbowlSpectator}
             />
           ))}
         </div>
@@ -2441,7 +2461,7 @@ export default function RoomPage() {
       {debateTurn?.mode === "structured" && !roomId.startsWith("dm-") && (
         <TurnBanner
           turn={debateTurn}
-          myPosition={activeMyPosition}
+          myPosition={fishbowlSpectator ? null : activeMyPosition}
           myUserId={userId}
           isOwner={isOwner}
           isAdmin={isAdmin}
