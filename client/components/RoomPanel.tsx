@@ -5,6 +5,7 @@ import ConfirmModal from "./ConfirmModal";
 import { api } from "@/lib/api";
 import { useFocusTrap } from "@/lib/useFocusTrap";
 import { ShieldCheck, ShieldOff, VolumeX, Volume2, Timer, Lock } from "@/lib/icons";
+import { roomTitle } from "@/lib/roomNames";
 
 interface Member { userId: string; username: string; avatarUrl?: string | null; role?: string; }
 interface RoomMeta {
@@ -146,7 +147,7 @@ export default function RoomPanel({
 
         {/* Header */}
         <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 px-4 py-3 shrink-0">
-          <span className="font-display text-sm font-bold text-gray-900 dark:text-gray-100">#{meta?.name ?? roomId}</span>
+          <span className="font-display text-sm font-bold text-gray-900 dark:text-gray-100">{roomTitle(meta?.name ?? roomId, { proposition: (meta as any)?.proposition })}</span>
           <button onClick={onClose} className="text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition-colors">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
               <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />

@@ -6,6 +6,7 @@ import { getSocket } from "@/lib/socket";
 import type { AppNotification } from "@/lib/types";
 import { api } from "@/lib/api";
 import { Bell } from "@/lib/icons";
+import { roomKind, roomLabel } from "@/lib/roomNames";
 
 const SERVER = process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:3001";
 
@@ -92,8 +93,14 @@ export default function NotificationBell({ userId, username, collapsed, openUp, 
   }
 
   function goToMention(notif: AppNotification) {
-    if (!notif.roomName || notif.roomName.startsWith("dm:")) return;
-    router.push(`/room/${notif.roomName}`);
+    if (!notif.roomName) return;
+    // DM rooms are "dm-<id>-<id>" (the "dm:" check never matched), and that
+    // id isn't a page — the conversation lives under /messages.
+    if (roomKind(notif.roomName) === "dm") {
+      router.push(notif.fromUsername ? `/messages/${encodeURIComponent(notif.fromUsername)}` : "/messages");
+    } else {
+      router.push(`/room/${notif.roomName}`);
+    }
     setOpen(false);
   }
 
@@ -156,8 +163,8 @@ export default function NotificationBell({ userId, username, collapsed, openUp, 
             {pending.length > 0 && (
               <div className="border-b border-gray-200/60 dark:border-gray-800/60">
                 {pending.map(n => {
-                  const isDM = n.roomName?.startsWith("dm:");
-                  const displayRoom = isDM ? `DM from ${n.fromUsername}` : `#${n.roomName}`;
+                  const isDM = roomKind(n.roomName) === "dm";
+                  const displayRoom = isDM ? `DM from ${n.fromUsername}` : roomLabel(n.roomName);
                   return (
                     <div key={n.id} className={`px-4 py-3 ${!n.read ? "bg-indigo-100 dark:bg-indigo-950/20" : ""}`}>
                       <div className="flex items-start gap-2.5">
@@ -243,7 +250,7 @@ export default function NotificationBell({ userId, username, collapsed, openUp, 
                     <p className="text-xs text-gray-800 dark:text-gray-200">
                       <span className="font-semibold">{n.fromUsername}</span>
                       {" mentioned you in "}
-                      <span className="font-semibold text-indigo-600 dark:text-indigo-400">#{n.roomName}</span>
+                      <span className="font-semibold text-indigo-600 dark:text-indigo-400">{roomLabel(n.roomName)}</span>
                     </p>
                     {n.content && (
                       <p className="mt-0.5 truncate text-[11px] text-gray-500 dark:text-gray-400">"{n.content}"</p>
@@ -259,11 +266,11 @@ export default function NotificationBell({ userId, username, collapsed, openUp, 
 
             {/* Resolved invites */}
             {resolvedInvites.map(n => {
-              const isDM = n.roomName?.startsWith("dm:");
+              const isDM = roomKind(n.roomName) === "dm";
               return (
                 <div key={n.id} className="px-4 py-2.5 opacity-50">
                   <p className="text-xs text-gray-600 dark:text-gray-400">
-                    {isDM ? "DM invite" : `Invite to #${n.roomName}`}
+                    {isDM ? "DM invite" : `Invite to ${roomLabel(n.roomName)}`}
                     {" · "}
                     <span className={n.accepted ? "text-emerald-600 dark:text-emerald-400" : "text-gray-500 dark:text-gray-400"}>
                       {n.accepted ? "Accepted" : "Declined"}

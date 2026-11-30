@@ -3,6 +3,7 @@
 import { useState } from "react";
 import ConfirmModal from "./ConfirmModal";
 import { api } from "@/lib/api";
+import { roomTitle } from "@/lib/roomNames";
 
 interface Member {
   userId: string;
@@ -112,7 +113,7 @@ export default function RoomDetails({ roomId, meta, onlineMembers, currentUserId
         <div className="border-b border-gray-200 dark:border-gray-800 px-4 py-3">
           <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Room</p>
           <div className="flex items-center gap-2">
-            <span className="font-display text-base font-bold text-gray-900 dark:text-gray-100">#{meta?.name ?? roomId}</span>
+            <span className="font-display text-base font-bold text-gray-900 dark:text-gray-100">{roomTitle(meta?.name ?? roomId, { proposition: (meta as any)?.proposition })}</span>
             {meta?.isPrivate && (
               <span className="flex items-center gap-1 rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] font-medium text-gray-600 dark:text-gray-300">
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3">
