@@ -19,7 +19,8 @@
     "stats:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-stats.ts",
     "races:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-races.ts",
     "leftovers:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-leftovers.ts",
-    "moments:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-moments.ts"
+    "moments:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-moments.ts",
+    "refuted:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-refuted.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.36.3",
