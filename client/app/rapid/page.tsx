@@ -251,7 +251,7 @@ export default function RapidPage() {
             <div className="mb-3 flex items-baseline justify-between gap-3">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Your last rounds</h2>
               {rounds && rounds.length > 0 && (
-                <Link href="/profile" className="-my-3 inline-flex min-h-11 items-center py-3 text-xs font-semibold text-orange-700 transition-colors hover:text-orange-600 dark:text-orange-400">Full history</Link>
+                <Link href={`/u/${encodeURIComponent(username)}`} className="-my-3 inline-flex min-h-11 items-center py-3 text-xs font-semibold text-orange-700 transition-colors hover:text-orange-600 dark:text-orange-400">Full history</Link>
               )}
             </div>
             <div className="space-y-2.5">

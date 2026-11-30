@@ -79,8 +79,11 @@ function MatchCard({ m, onWatch, compact, myId }: { m: LiveMatch; onWatch: () =>
     <div className={`flex flex-col gap-3 rounded-2xl border border-gray-200 bg-white p-4 shadow-card transition-all hover:-translate-y-0.5 hover:border-gray-300 hover:shadow-elevated dark:border-gray-800 dark:bg-gray-900 dark:hover:border-gray-700 ${compact ? "w-72 shrink-0" : ""}`}>
       <div className="flex items-center gap-2">
         <LiveDot />
-        <span className="rounded-full border border-gray-200 bg-gray-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-gray-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
-          {m.type === "team" ? `${m.teamSize}v${m.teamSize}` : "1v1"}
+        {/* Rapid rounds share this grid with Battle Grounds; say which is which. */}
+        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${m.isRapid
+          ? "border-orange-200 bg-orange-50 text-orange-700 dark:border-orange-900/60 dark:bg-orange-950/40 dark:text-orange-300"
+          : "border-gray-200 bg-gray-100 text-gray-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"}`}>
+          {m.isRapid ? "Rapid" : m.type === "team" ? `${m.teamSize}v${m.teamSize}` : "1v1"}
         </span>
         <span className="ml-auto flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400">
           <svg viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3"><path d="M8 3C4.5 3 1.7 5.1 1 8c.7 2.9 3.5 5 7 5s6.3-2.1 7-5c-.7-2.9-3.5-5-7-5Zm0 8a3 3 0 1 1 0-6 3 3 0 0 1 0 6Zm0-1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" /></svg>
@@ -172,7 +175,7 @@ export default function LiveMatches({ variant = "grid" }: { variant?: "grid" | "
           </div>
           <div>
             <p className="font-display text-base font-semibold text-gray-900 dark:text-white">No live matches right now</p>
-            <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">When players start ranked 1v1 or team matches, they&rsquo;ll appear here to watch.</p>
+            <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">When players start Rapid rounds, ranked 1v1s or team matches, they&rsquo;ll appear here to watch.</p>
           </div>
         </div>
       ) : (
