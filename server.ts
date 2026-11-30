@@ -5277,18 +5277,19 @@ async function startTeamMatchIfReady(challengeId: string): Promise<string | null
     skipDuplicates: true,
   } as any);
 
-  // Snapshot ELO for all members
+  // Snapshot each member's TEAM rating. Team play is its own ladder: a shared
+  // result used to move each member's Battle Grounds (1v1) rating.
   const allIds = [...teamA, ...teamB];
   const eloRows = await prisma.$queryRawUnsafe<{ id: string; elo: number }[]>(
-    `SELECT id, elo FROM "User" WHERE id = ANY($1::text[])`, allIds,
+    `SELECT id, "teamElo" AS elo FROM "User" WHERE id = ANY($1::text[])`, allIds,
   );
   const eloBefore: Record<string, number> = {};
-  for (const uid of allIds) eloBefore[uid] = eloRows.find((r) => r.id === uid)?.elo ?? 1200;
+  for (const uid of allIds) eloBefore[uid] = Number(eloRows.find((r) => r.id === uid)?.elo ?? 1200);
 
   await prisma.$executeRawUnsafe(
     `INSERT INTO "TeamMatch"
-       ("id","challengeId","roomName","topic","teamSize","sideAStance","teamA","teamB","eloBefore")
-     VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8)`,
+       ("id","challengeId","roomName","topic","teamSize","sideAStance","teamA","teamB","eloBefore","ladder")
+     VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8,'team')`,
     challengeId, roomName, ch.claim, size, sideAStance,
     JSON.stringify(teamA), JSON.stringify(teamB), JSON.stringify(eloBefore),
   );
@@ -5739,9 +5740,13 @@ app.post("/api/team/complete", aiRouteLimiter, async (req, res) => {
       const { newA } = calcElo(eloBefore[uid] ?? 1200, avgA, winningSide === "B");
       eloAfter[uid] = newA;
     }
-    // The change, not the after-value: see completeCompetitiveMatch.
+    // The change, not the after-value: see completeCompetitiveMatch. On the
+    // ladder the match was started on — the team rating, or for a match begun
+    // before team play had its own ladder, the Battle Grounds rating its
+    // snapshot was taken from. Column chosen from a fixed pair, safe to inline.
+    const ladderCol = match.ladder === "team" ? `"teamElo"` : `elo`;
     for (const uid of [...teamA, ...teamB]) {
-      await prisma.$executeRawUnsafe(`UPDATE "User" SET elo = elo + $1 WHERE id = $2`, eloAfter[uid] - (eloBefore[uid] ?? 1200), uid);
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET ${ladderCol} = ${ladderCol} + $1 WHERE id = $2`, eloAfter[uid] - (eloBefore[uid] ?? 1200), uid);
     }
 
     await prisma.$executeRawUnsafe(
@@ -6808,6 +6813,7 @@ app.get("/api/live-matches", async (_req, res) => {
       prisma.$queryRawUnsafe<any[]>(
         `SELECT cm."roomName", cm."challengerId", cm."challengedId", cm."isRapid",
                 cm."challengerStance", cm."challengedStance", cm."createdAt",
+                (cm."tournamentId" IS NOT NULL) AS "isTournament",
                 COALESCE(c.claim, p.text) AS topic
          FROM "CompetitiveMatch" cm
          LEFT JOIN "Challenge" c ON cm."challengeId" = c.id
@@ -6816,7 +6822,7 @@ app.get("/api/live-matches", async (_req, res) => {
          ORDER BY cm."createdAt" DESC LIMIT 40`,
       ).catch(() => [] as any[]),
       prisma.$queryRawUnsafe<any[]>(
-        `SELECT "roomName", topic, "teamSize", "sideAStance", "teamA", "teamB", "createdAt"
+        `SELECT "roomName", topic, "teamSize", "sideAStance", "teamA", "teamB", "createdAt", ladder
          FROM "TeamMatch" WHERE status = 'active' ORDER BY "createdAt" DESC LIMIT 40`,
       ).catch(() => [] as any[]),
     ]);
@@ -6829,16 +6835,19 @@ app.get("/api/live-matches", async (_req, res) => {
       try { (JSON.parse(r.teamB) as string[]).forEach(id => ids.add(id)); } catch {}
     }
     const users = ids.size
-      ? await prisma.$queryRawUnsafe<{ id: string; username: string; elo: number; rapidElo: number }[]>(
-          `SELECT id, username, elo, "rapidElo" FROM "User" WHERE id = ANY($1::text[])`, [...ids],
+      ? await prisma.$queryRawUnsafe<{ id: string; username: string; elo: number; rapidElo: number; teamElo: number }[]>(
+          `SELECT id, username, elo, "rapidElo", "teamElo" FROM "User" WHERE id = ANY($1::text[])`, [...ids],
         ).catch(() => [] as any[])
       : [];
-    const uMap = new Map(users.map(u => [u.id, { username: u.username, elo: Number(u.elo ?? 1200), rapidElo: Number(u.rapidElo ?? 1200) }]));
+    const uMap = new Map(users.map(u => [u.id, { username: u.username, elo: Number(u.elo ?? 1200), rapidElo: Number(u.rapidElo ?? 1200), teamElo: Number(u.teamElo ?? 1200) }]));
     // Each player's rating on the ladder this match is played on — a Rapid
-    // card used to show the Battle Grounds rating.
-    const who = (id: string, rapid = false) => {
+    // card used to show the Battle Grounds rating, and so did a team card. A
+    // bracket match is unranked: no rating is at stake, so none is shown.
+    const who = (id: string, ladder: "battle" | "rapid" | "team" | "none" = "battle") => {
       const u = uMap.get(id);
-      return { username: u?.username ?? "Player", elo: (rapid ? u?.rapidElo : u?.elo) ?? 1200 };
+      const elo = ladder === "none" ? null
+        : (ladder === "rapid" ? u?.rapidElo : ladder === "team" ? u?.teamElo : u?.elo) ?? 1200;
+      return { username: u?.username ?? "Player", elo };
     };
     const oppStance = (s: string) => (s === "affirmative" ? "negative" : "affirmative");
     const viewers = (roomName: string) => presence.get(roomName)?.size ?? 0;
@@ -6851,11 +6860,12 @@ app.get("/api/live-matches", async (_req, res) => {
         // Lets a caller show one mode's rounds without a second endpoint —
         // the Rapid home would otherwise advertise Battle Grounds matches.
         isRapid: !!r.isRapid,
+        isTournament: !!r.isTournament,
         teamSize: 1,
         sideAStance: r.challengerStance,
         sideBStance: r.challengedStance,
-        sideA: [who(r.challengerId, !!r.isRapid)],
-        sideB: [who(r.challengedId, !!r.isRapid)],
+        sideA: [who(r.challengerId, r.isRapid ? "rapid" : r.isTournament ? "none" : "battle")],
+        sideB: [who(r.challengedId, r.isRapid ? "rapid" : r.isTournament ? "none" : "battle")],
         participantIds: [r.challengerId, r.challengedId],
         viewers: viewers(r.roomName),
         startedAt: r.createdAt,
@@ -6871,8 +6881,8 @@ app.get("/api/live-matches", async (_req, res) => {
           teamSize: Number(r.teamSize ?? teamA.length),
           sideAStance: r.sideAStance,
           sideBStance: oppStance(r.sideAStance),
-          sideA: teamA.map((id) => who(id)),
-          sideB: teamB.map((id) => who(id)),
+          sideA: teamA.map((id) => who(id, r.ladder === "team" ? "team" : "battle")),
+          sideB: teamB.map((id) => who(id, r.ladder === "team" ? "team" : "battle")),
           participantIds: [...teamA, ...teamB],
           viewers: viewers(r.roomName),
           startedAt: r.createdAt,
@@ -6894,7 +6904,7 @@ app.get("/api/live-matches", async (_req, res) => {
 
     // Surface the highest-rated / most-watched matches first
     const prominence = (m: typeof matches[number]) => {
-      const maxElo = Math.max(0, ...[...m.sideA, ...m.sideB].map(p => p.elo));
+      const maxElo = Math.max(0, ...[...m.sideA, ...m.sideB].map(p => p.elo ?? 0));
       return m.viewers * 10000 + maxElo;
     };
     liveMatches.sort((a, b) => prominence(b) - prominence(a));
@@ -6941,7 +6951,7 @@ app.get("/api/arena-result/:roomName", async (req, res) => {
         `SELECT name FROM "CustomBot" WHERE id = $1 LIMIT 1`, row.botId);
       botName = b[0]?.name ?? "Custom opponent";
     }
-    res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, botName });
+    res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, botName, ranked: !!row.ranked });
   } catch {
     res.status(500).json({ error: "Server error" });
   }
@@ -7209,7 +7219,7 @@ async function buildProfilePayload(
 ) {
   const uid = user.id;
   const uRows = await prisma.$queryRawUnsafe<any[]>(
-    `SELECT elo, "arenaElo", "rapidElo", "isPro", "avgClaimScore", "avgAccuracy", "avgRelevance", "avgEvidence", "avgLogic", "avgImpact",
+    `SELECT elo, "arenaElo", "rapidElo", "teamElo", "isPro", "avgClaimScore", "avgAccuracy", "avgRelevance", "avgEvidence", "avgLogic", "avgImpact",
             "claimsRated", "dailyStreak", "longestStreak", "featuredMedals"
      FROM "User" WHERE id = $1`, uid,
   ).catch(() => [] as any[]);
@@ -7221,6 +7231,8 @@ async function buildProfilePayload(
   // client. It ships here, free, on the same card as the other two — a rating
   // the user already earned must never make its debut behind the Pro gate.
   const rapidElo = Number(u0.rapidElo ?? 1200);
+  // Team play has its own ladder too (see startTeamMatchIfReady).
+  const teamElo = Number(u0.teamElo ?? 1200);
   const claimAverages = {
     score:     Math.round(Number(u0.avgClaimScore ?? 0) * 10) / 10,
     accuracy:  Math.round(Number(u0.avgAccuracy   ?? 0) * 10) / 10,
@@ -7236,7 +7248,12 @@ async function buildProfilePayload(
   const [cred, debateRows, messageRows, arenaRows, arenaStats, botsRows, teamWinRows, compWinRows, compRankRows, arenaRankRows, rapidRankRows] = await Promise.all([
     computeCredibility(uid, prisma).catch(() => null),
     prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(*) AS count FROM "RoomMember" rm JOIN "Room" r ON r.id = rm."roomId" WHERE rm."userId" = $1 AND r."isDM" = false AND r."isBotRoom" = false`,
+      // Debates joined: group debates. Match rooms (Rapid, Battle Grounds,
+      // team, brackets) have their own stats and medals and used to count here
+      // too — every Rapid round was a "debate joined" toward the Debater medal.
+      `SELECT COUNT(*) AS count FROM "RoomMember" rm JOIN "Room" r ON r.id = rm."roomId"
+        WHERE rm."userId" = $1 AND r."isDM" = false AND r."isBotRoom" = false
+          AND r.name NOT LIKE 'comp-%' AND r.name NOT LIKE 'trn-%'`,
       uid,
     ).catch(() => [{ count: 0n }]),
     prisma.$queryRawUnsafe<{ count: bigint }[]>(
@@ -7244,7 +7261,10 @@ async function buildProfilePayload(
       uid,
     ).catch(() => [{ count: 0n }]),
     prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(*) AS count FROM "RoomMember" rm JOIN "Room" r ON r.id = rm."roomId" WHERE rm."userId" = $1 AND r."isBotRoom" = true`,
+      // Bot matches PLAYED — the record beside it is wins and losses from
+      // ArenaMatch, so the count comes from there too. It counted bot-room
+      // memberships: unfinished rooms, and other people's rooms you'd visited.
+      `SELECT COUNT(*) AS count FROM "ArenaMatch" WHERE "userId" = $1`,
       uid,
     ).catch(() => [{ count: 0n }]),
     prisma.$queryRawUnsafe<{ wins: bigint; losses: bigint; bonus: number }[]>(
@@ -7286,10 +7306,19 @@ async function buildProfilePayload(
        )`,
       uid,
     ).catch(() => [{ count: 0n }]),
-    prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(*) AS count FROM "CompetitiveMatch" WHERE status = 'complete' AND "winnerId" = $1`,
+    // 1v1 wins by ladder. "Duelist (1v1)" sits beside the Ranked Ladder and
+    // counted every CompetitiveMatch win: Rapid rounds (minutes long, its own
+    // ladder) and unranked bracket matches a host can stage. Battle Grounds
+    // wins only now — Rapid wins earn their own medal, and battle counts how
+    // many ranked 1v1s were finished at all.
+    prisma.$queryRawUnsafe<{ count: bigint; rapid: bigint; battle: bigint }[]>(
+      `SELECT COUNT(*) FILTER (WHERE "winnerId" = $1 AND "isRapid" IS NOT TRUE AND "tournamentId" IS NULL) AS count,
+              COUNT(*) FILTER (WHERE "winnerId" = $1 AND "isRapid" = TRUE) AS rapid,
+              COUNT(*) FILTER (WHERE "isRapid" IS NOT TRUE AND "tournamentId" IS NULL) AS battle
+         FROM "CompetitiveMatch"
+        WHERE status = 'complete' AND ("challengerId" = $1 OR "challengedId" = $1)`,
       uid,
-    ).catch(() => [{ count: 0n }]),
+    ).catch(() => [{ count: 0n, rapid: 0n, battle: 0n }]),
     // Competitive (Battle Grounds) rank by ELO, over the same cohort the leaderboard
     // shows: rated players — elo moved off the 1200 default, or has a completed win.
     prisma.$queryRawUnsafe<any[]>(
@@ -7359,6 +7388,8 @@ async function buildProfilePayload(
     messageCount: stats.messageCount,
     teamWins: Number((teamWinRows[0] as any)?.count ?? 0),
     competitiveWins: Number((compWinRows[0] as any)?.count ?? 0),
+    rapidWins: Number((compWinRows[0] as any)?.rapid ?? 0),
+    battleMatches: Number((compWinRows[0] as any)?.battle ?? 0),
     accountAgeDays,
   };
   const medals = computeMedals(medalStats);
@@ -7387,7 +7418,7 @@ async function buildProfilePayload(
   // isPro is public by design — the badge is worn, and status is the one thing
   // Pro is allowed to sell. Read from the same row the rest of this payload uses.
   const isPro = !!(u0 as any).isPro;
-  return { ...publicUser, isPro, elo, arenaElo, rapidElo, stats, claimAverages, medals, featuredMedals, competitiveRank, arenaRank, rapidRank, ...(cred ? { cred } : {}) };
+  return { ...publicUser, isPro, elo, arenaElo, rapidElo, teamElo, stats, claimAverages, medals, featuredMedals, competitiveRank, arenaRank, rapidRank, ...(cred ? { cred } : {}) };
 }
 
 // GET /api/users/:id/profile — profile; account fields only for the owner
@@ -7443,7 +7474,8 @@ app.get("/api/users/:id/matches", async (req, res) => {
       // rapid round in a history list just read "Debate".
       `SELECT cm."roomName", cm."challengerId", cm."challengedId", cm."winnerId", cm.verdict,
               cm."challengerEloBefore", cm."challengedEloBefore", cm."challengerEloAfter", cm."challengedEloAfter",
-              cm."completedAt", cm."isRapid", COALESCE(c.claim, p.text) AS topic,
+              cm."completedAt", cm."isRapid", (cm."tournamentId" IS NOT NULL) AS "isTournament",
+              COALESCE(c.claim, p.text) AS topic,
               uc.username AS "challengerName", ud.username AS "challengedName"
        FROM "CompetitiveMatch" cm
        LEFT JOIN "Challenge" c ON cm."challengeId" = c.id
@@ -7467,6 +7499,8 @@ app.get("/api/users/:id/matches", async (req, res) => {
         // alone would show it as a defeat on any history list.
         drawn: r.winnerId == null,
         isRapid: !!r.isRapid,
+        // A bracket match: unranked, and labelled "Battle" on profiles before.
+        isTournament: !!r.isTournament,
         eloAfter,
         eloDelta: eloAfter - eloBefore,
         verdict: r.verdict ?? "",
@@ -7961,7 +7995,7 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
     // on a paid page. The outer catch 500s and the client shows its error branch.
     const [ratingRows, rubricLifetime, rubricWeeks, fmtComp, fmtTeam, fmtArena, byCat, h2h, botRows, arenaCurve] = await Promise.all([
       prisma.$queryRawUnsafe<any[]>(
-        `SELECT elo::int AS elo, "arenaElo"::int AS "arenaElo", "rapidElo"::int AS "rapidElo" FROM "User" WHERE id = $1`, userId),
+        `SELECT elo::int AS elo, "arenaElo"::int AS "arenaElo", "rapidElo"::int AS "rapidElo", "teamElo"::int AS "teamElo" FROM "User" WHERE id = $1`, userId),
 
       prisma.$queryRawUnsafe<any[]>(
         `SELECT "avgClaimScore"::float8 AS score, "avgAccuracy"::float8 AS accuracy, "avgRelevance"::float8 AS relevance,
@@ -7986,8 +8020,12 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
 
       // Battle Grounds and Rapid are separate ladders and separate rows — the
       // existing match feed blends them, which makes both numbers meaningless.
+      // Bracket matches are their own row: unranked, and a host stages them, so
+      // they counted as Battle Grounds wins and losses they never were.
       prisma.$queryRawUnsafe<any[]>(
-        `SELECT ("isRapid" IS TRUE) AS rapid,
+        `SELECT CASE WHEN "isRapid" IS TRUE THEN 'rapid'
+                     WHEN "tournamentId" IS NOT NULL THEN 'tournament'
+                     ELSE 'battle' END AS kind,
                 COUNT(*)::int AS played,
                 COUNT(*) FILTER (WHERE "winnerId" = $1)::int AS wins
            FROM "CompetitiveMatch"
@@ -8059,27 +8097,41 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
           ORDER BY "createdAt" ASC LIMIT 300`, userId),
     ]);
 
-    // Rating curves for the two human ladders, reconstructed from the elo columns
-    // each match already stores. Team completions move the SAME "elo" column
-    // without leaving a CompetitiveMatch row, so the Battle Grounds curve unions
-    // them — omit that and the chart shows unexplained jumps.
+    // Rating curves, reconstructed from the before/after each match stores,
+    // each point on the ladder that match actually moved:
+    //   - Battle Grounds: ranked 1v1s, plus team matches from before team play
+    //     had its own ladder (they moved this same "elo"; without them the
+    //     curve jumped for no visible reason — this comment always said they
+    //     were unioned in, and they never were).
+    //   - Rapid: Rapid rounds.
+    //   - Team: team matches since team play got its own ladder.
+    // Bracket matches move no rating and stored a frozen snapshot, which drew
+    // a point at the old rating on the Battle Grounds curve; they're left out.
     const compCurve = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT "completedAt" AS at, ("isRapid" IS TRUE) AS rapid,
+      `SELECT "completedAt" AS at, CASE WHEN "isRapid" IS TRUE THEN 'rapid' ELSE 'battle' END AS ladder,
               (CASE WHEN "challengerId" = $1 THEN "challengerEloAfter" ELSE "challengedEloAfter" END)::int AS elo,
               (CASE WHEN "challengerId" = $1 THEN "challengerEloAfter" - "challengerEloBefore"
                     ELSE "challengedEloAfter" - "challengedEloBefore" END)::int AS delta
          FROM "CompetitiveMatch"
-        WHERE status = 'complete' AND "completedAt" IS NOT NULL
+        WHERE status = 'complete' AND "completedAt" IS NOT NULL AND "tournamentId" IS NULL
           AND ("challengerId" = $1 OR "challengedId" = $1)
           AND (CASE WHEN "challengerId" = $1 THEN "challengerEloAfter" ELSE "challengedEloAfter" END) IS NOT NULL
-        ORDER BY "completedAt" ASC LIMIT 300`, userId);
+       UNION ALL
+       SELECT "completedAt" AS at, CASE WHEN ladder = 'team' THEN 'team' ELSE 'battle' END AS ladder,
+              ("eloAfter"::jsonb ->> $1)::int AS elo,
+              (("eloAfter"::jsonb ->> $1)::int - ("eloBefore"::jsonb ->> $1)::int) AS delta
+         FROM "TeamMatch"
+        WHERE status = 'complete' AND "completedAt" IS NOT NULL
+          AND "eloAfter" IS NOT NULL AND ("eloAfter"::jsonb ? $1) AND ("eloBefore"::jsonb ? $1)
+        ORDER BY at ASC LIMIT 400`, userId);
 
     const u = ratingRows[0] ?? {};
     const rate = (wins: number, played: number) =>
       played >= ANALYTICS_MIN_RATE_N ? Math.round((wins / played) * 1000) / 10 : null;
 
-    const compRapid = fmtComp.find(r => r.rapid) ?? { played: 0, wins: 0 };
-    const compBattle = fmtComp.find(r => !r.rapid) ?? { played: 0, wins: 0 };
+    const compRapid = fmtComp.find(r => r.kind === "rapid") ?? { played: 0, wins: 0 };
+    const compBattle = fmtComp.find(r => r.kind === "battle") ?? { played: 0, wins: 0 };
+    const compTournament = fmtComp.find(r => r.kind === "tournament") ?? { played: 0, wins: 0 };
     const team = fmtTeam[0] ?? { played: 0, wins: 0 };
     const arenaRanked = fmtArena.find(r => r.ranked) ?? { played: 0, wins: 0 };
     const arenaPractice = fmtArena.find(r => !r.ranked) ?? { played: 0, wins: 0 };
@@ -8087,6 +8139,13 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
       format: key, label,
       played: r.played, wins: r.wins, losses: r.played - r.wins, winRate: rate(r.wins, r.played),
     });
+
+    // Custom opponents are named by their author; the page showed their uuid.
+    const customIds = botRows.map(b => b.botId).filter((id: string) => !isBuiltinBot(id));
+    const customBotNames = new Map<string, string>(customIds.length
+      ? (await prisma.$queryRawUnsafe<{ id: string; name: string }[]>(
+          `SELECT id, name FROM "CustomBot" WHERE id = ANY($1::text[])`, customIds)).map(r => [r.id, r.name])
+      : []);
 
     // Opponent names resolved in one pass; deleted accounts are withheld.
     const oppIds = h2h.map(r => r.opponentId).filter(Boolean);
@@ -8099,8 +8158,9 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
     const payload = {
       minRateN: ANALYTICS_MIN_RATE_N,
       ratings: {
-        battle: { current: Number(u.elo ?? 1200), points: compCurve.filter(p => !p.rapid) },
-        rapid: { current: Number(u.rapidElo ?? 1200), points: compCurve.filter(p => p.rapid) },
+        battle: { current: Number(u.elo ?? 1200), points: compCurve.filter(p => p.ladder === "battle") },
+        rapid: { current: Number(u.rapidElo ?? 1200), points: compCurve.filter(p => p.ladder === "rapid") },
+        team: { current: Number(u.teamElo ?? 1200), points: compCurve.filter(p => p.ladder === "team") },
         arena: {
           current: Number(u.arenaElo ?? 1200),
           startedAt: arenaCurve[0]?.at ?? null,
@@ -8116,6 +8176,7 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
       formats: [
         fmt("battle", "Battle Grounds", compBattle),
         fmt("rapid", "Rapid Fire", compRapid),
+        fmt("tournament", "Tournaments", compTournament),
         fmt("team", "Team", team),
         fmt("arena_ranked", "Training Grounds (ranked)", arenaRanked),
         fmt("arena_practice", "Training Grounds (practice)", arenaPractice),
@@ -8126,7 +8187,7 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
         fromRapid: c.fromRapid, fromArena: c.fromArena,
       })),
       uncategorised: {
-        played: compBattle.played + team.played + arenaPractice.played,
+        played: compBattle.played + compTournament.played + team.played + arenaPractice.played,
       },
       headToHead: h2h.map(r => {
         const o = oppById.get(r.opponentId);
@@ -8139,7 +8200,8 @@ app.get("/api/analytics/me", heavyReadLimiter, async (req, res) => {
         };
       }),
       bots: botRows.map(b => ({
-        botId: b.botId, name: b.botId, played: b.played,
+        // A custom opponent's name, not its id; built-ins are named client-side.
+        botId: b.botId, name: customBotNames.get(b.botId) ?? b.botId, played: b.played,
         wins: b.wins, losses: b.played - b.wins, ranked: b.ranked,
       })),
     };
@@ -10084,6 +10146,9 @@ async function start() {
     // Rapid Fire has its own ladder so short, stranger-matched rounds can't move
     // the Battle Grounds rating.
     await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "rapidElo" INTEGER NOT NULL DEFAULT 1200`);
+    // Team matches likewise: they moved the Battle Grounds "elo", the 1v1
+    // ladder, from a result you shared with teammates.
+    await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "teamElo" INTEGER NOT NULL DEFAULT 1200`);
     // Pro entitlement + Stripe linkage (see the Billing/Pro section).
     await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "isPro" BOOLEAN NOT NULL DEFAULT false`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "stripeCustomerId" TEXT`);
@@ -10416,6 +10481,10 @@ async function start() {
         "completedAt" TIMESTAMP
       )
     `);
+    // Which rating a team match moves. NULL on matches from before team play
+    // had its own ladder: those moved the Battle Grounds "elo", and the curves
+    // read this to put each one on the ladder it actually changed.
+    await prisma.$executeRawUnsafe(`ALTER TABLE "TeamMatch" ADD COLUMN IF NOT EXISTS "ladder" TEXT`);
     console.log("[DB] Team competitive tables ready");
   } catch (e) {
     console.error("[DB] Team competitive table setup failed:", e);
