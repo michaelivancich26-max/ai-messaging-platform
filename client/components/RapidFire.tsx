@@ -43,6 +43,8 @@ export function useRapidQueue(userId: string, username: string) {
   const [found, setFound] = useState<MatchFound | null>(null);
   const [needsDeck, setNeedsDeck] = useState<NeedsDeck | null>(null);
   const queuedRef = useRef(false);
+  // The category the current queue entry was made with, to re-enter on reconnect.
+  const queuedCategoryRef = useRef<string | null>(null);
 
   useEffect(() => {
     api(`${SERVER}/api/topics`).then(r => r.json())
@@ -71,7 +73,8 @@ export function useRapidQueue(userId: string, username: string) {
     if (!userId || !username) return;
     const socket = getSocket();
 
-    const onWaiting = () => { setQueued(true); queuedRef.current = true; setSince(Date.now()); };
+    // Keep the original start time when the server re-confirms after a reconnect.
+    const onWaiting = () => { setQueued(true); queuedRef.current = true; setSince((s) => s ?? Date.now()); };
     const onLeft = () => { setQueued(false); queuedRef.current = false; setSince(null); };
     const onFound = (m: MatchFound) => {
       setQueued(false); queuedRef.current = false; setSince(null);
@@ -91,7 +94,15 @@ export function useRapidQueue(userId: string, username: string) {
     socket.on("rapidQueueLeft", onLeft);
     socket.on("rapidMatchFound", onFound);
     socket.on("rapidNeedsDeck", onNeedsDeck);
+    // The server drops a socket from the pool when it disconnects. A blip
+    // (Wi-Fi handoff, laptop sleep, server restart) used to leave the page
+    // saying "waiting…" while it sat in no queue at all, forever. Re-enter.
+    const onReconnect = () => {
+      if (queuedRef.current) socket.emit("rapidQueueJoin", { categoryId: queuedCategoryRef.current });
+    };
+    socket.on("connect", onReconnect);
     return () => {
+      socket.off("connect", onReconnect);
       socket.off("rapidQueueWaiting", onWaiting);
       socket.off("rapidQueueLeft", onLeft);
       socket.off("rapidMatchFound", onFound);
@@ -105,7 +116,8 @@ export function useRapidQueue(userId: string, username: string) {
   }, [userId, username]);
 
   const join = useCallback(() => {
-    getSocket().emit("rapidQueueJoin", { categoryId: selected === ANY ? null : selected });
+    queuedCategoryRef.current = selected === ANY ? null : selected;
+    getSocket().emit("rapidQueueJoin", { categoryId: queuedCategoryRef.current });
     setQueued(true); queuedRef.current = true; setSince(Date.now());
   }, [selected]);
 

@@ -38,7 +38,7 @@ export default function SubDebateModal({ messageContent, onConfirm, onClose, loa
         ref={trapRef}
         role="dialog"
         aria-modal="true"
-        className="relative w-full max-w-md mx-4 rounded-2xl bg-white dark:bg-gray-900 ring-1 ring-gray-200 dark:ring-gray-800 shadow-elevated animate-fadeIn"
+        className="relative w-full max-w-md mx-4 max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-gray-900 ring-1 ring-gray-200 dark:ring-gray-800 shadow-elevated animate-fadeIn"
         onClick={e => e.stopPropagation()}
         onKeyDown={handleKey}
       >

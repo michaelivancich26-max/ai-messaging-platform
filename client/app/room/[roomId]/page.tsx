@@ -44,6 +44,16 @@ const pendingRapidLeave: Map<string, ReturnType<typeof setTimeout>> =
 // RAPID_MIN_MESSAGES on the server.
 const RAPID_FLOOR = 3;
 
+// Mirrors isMatchRoomName on the server: comp-… (Rapid, Battle Grounds, team)
+// and trn-… (tournament bracket matches).
+function isMatchRoomName(name: string): boolean {
+  return name.startsWith("comp-") || name.startsWith("trn-");
+}
+
+// How long "is typing…" lasts without a fresh typing event. MessageInput
+// re-announces every 3s while typing continues.
+const TYPING_TTL_MS = 6000;
+
 export default function RoomPage() {
   const { roomId } = useParams<{ roomId: string }>();
   const router = useRouter();
@@ -107,7 +117,7 @@ export default function RoomPage() {
   const sidebarChannelRef = useRef<{ id: string; name: string } | null>(null);
   // Mobile: "channels" shows channel list, "chat" shows the chat area
   const [mobileView, setMobileView] = useState<"channels" | "chat">(
-    (roomId.startsWith("dm-") || roomId.startsWith("arena-") || roomId.startsWith("comp-")) ? "chat" : "channels"
+    (roomId.startsWith("dm-") || roomId.startsWith("arena-") || isMatchRoomName(roomId)) ? "chat" : "channels"
   );
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -115,7 +125,11 @@ export default function RoomPage() {
   const activeChannelRef = useRef<Channel | null>(null);
 
   const isBotRoom = roomId.startsWith("arena-");
-  const isCompetitiveRoom = roomId.startsWith("comp-");
+  // A match: Rapid, Battle Grounds and team rounds (comp-…) and tournament
+  // bracket matches (trn-…). Bracket rooms were missed by every comp- check, so
+  // the page treated them as group rooms: "Select a channel", no composer, no
+  // way to play — every bracket stalled in round one.
+  const isCompetitiveRoom = isMatchRoomName(roomId);
   // Spectator mode: ?spectate=1 → read-only viewing, never drives the match
   const [isSpectator, setIsSpectator] = useState(false);
   useEffect(() => {
@@ -174,10 +188,12 @@ export default function RoomPage() {
   const userIdRef = useRef(userId);
   useEffect(() => { userIdRef.current = userId; }, [userId]);
   const isAdmin: boolean = (session?.user as any)?.isAdmin ?? false;
-  const isOwner = roomMeta?.creatorId === userId;
+  // A match's recorded creator is one of its debaters (or the bracket's host);
+  // that gives no owner powers there — the server refuses them — so none show.
+  const isOwner = roomMeta?.creatorId === userId && !isMatchRoomName(roomId);
   const isModerator = moderatorIds.includes(userId);
-  // Moderation applies to regular debate rooms, not DMs or match rooms (arena/comp).
-  const isModeratableRoom = !roomId.startsWith("dm-") && !roomId.startsWith("arena-") && !roomId.startsWith("comp-");
+  // Moderation applies to regular debate rooms, not DMs or match rooms (arena/comp/trn).
+  const isModeratableRoom = !roomId.startsWith("dm-") && !roomId.startsWith("arena-") && !isMatchRoomName(roomId);
   const canModerate = isModeratableRoom && (isOwner || isAdmin || isModerator);
   const [dmPartner, setDmPartner] = useState<string | null>(null);
 
@@ -213,6 +229,7 @@ export default function RoomPage() {
     // On initial connect the auto-join effect handles joinChannel.
     // On reconnects we must re-send it ourselves since the server loses room membership.
     let initialConnectDone = socket.connected; // already connected = first connect already fired
+    const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
     function rejoin() {
       socket.emit("joinRoom", { roomId, roomName: roomId, password: roomPassword });
       if (initialConnectDone && activeChannelRef.current) {
@@ -223,8 +240,18 @@ export default function RoomPage() {
     }
     socket.on("connect", rejoin);
     if (socket.connected) rejoin();
-    socket.on("connect_error", (err) => console.error("[Socket] connect_error", err.message));
-    socket.on("error", ({ message }: { message: string }) => setToast(message));
+    // A named handler, so cleanup removes only this one. A bare
+    // socket.off("connect_error") also stripped lib/socket.ts's own handler —
+    // the one that refreshes an expired token and retries — so after leaving
+    // any room, an expired session could never reconnect.
+    const onConnectError = (err: Error) => console.error("[Socket] connect_error", err.message);
+    socket.on("connect_error", onConnectError);
+    // The server answers a refused send (not your turn, round over, too long…)
+    // with "error" and nothing else. Leaving the optimistic copy up showed a
+    // message the opponent never got — in Rapid, the sender then sat waiting
+    // for a reply to it while the server waited for them: a deadlock. A real
+    // message that does land is still appended by the "message" handler.
+    socket.on("error", ({ message }: { message: string }) => { setToast(message); dropLastOptimistic(); });
     socket.on("rateLimited", ({ event }: { event: string; scope: string }) => {
       // The server dropped this event (too fast) and will send no response. Surface
       // it and undo any optimistic UI so the sender doesn't see a false success.
@@ -244,7 +271,7 @@ export default function RoomPage() {
     socket.on("channelsUpdated", () => setChannelRefresh(v => v + 1));
     // Polls are a group-room feature. The server no longer suggests them in
     // matches, but an old event or a crafted one shouldn't pop a banner there.
-    socket.on("pollSuggested", (s: { question: string; options: string[] }) => { if (!roomId.startsWith("comp-")) setPollSuggestion(s); });
+    socket.on("pollSuggested", (s: { question: string; options: string[] }) => { if (!isMatchRoomName(roomId)) setPollSuggestion(s); });
     socket.on("pollCreated", (poll: Poll) => setActivePolls(prev => [poll, ...prev]));
     socket.on("pollUpdated", (poll: Poll) => setActivePolls(prev =>
       poll.closedAt ? prev.filter(p => p.id !== poll.id) : prev.map(p => p.id === poll.id ? poll : p)
@@ -351,12 +378,21 @@ export default function RoomPage() {
       setMessages((prev) => [...prev, message]);
     });
 
+    // "is typing…" expires on its own: if the typist's stopTyping never arrives
+    // (they closed the tab, lost signal, or left the channel), the indicator
+    // used to stay up for the rest of the session.
+    const clearTyping = (uid: string) => {
+      const t = typingTimers.get(uid);
+      if (t) { clearTimeout(t); typingTimers.delete(uid); }
+      setTypingUsers((prev) => { if (!prev.has(uid)) return prev; const next = new Map(prev); next.delete(uid); return next; });
+    };
     socket.on("userTyping", ({ userId: uid, username: uname }: { userId: string; username: string }) => {
       setTypingUsers((prev) => new Map(prev).set(uid, uname));
+      const t = typingTimers.get(uid);
+      if (t) clearTimeout(t);
+      typingTimers.set(uid, setTimeout(() => clearTyping(uid), TYPING_TTL_MS));
     });
-    socket.on("userStopTyping", ({ userId: uid }: { userId: string }) => {
-      setTypingUsers((prev) => { const next = new Map(prev); next.delete(uid); return next; });
-    });
+    socket.on("userStopTyping", ({ userId: uid }: { userId: string }) => clearTyping(uid));
     // Backfill membership for users who entered this room before RoomMember existed.
     // Skip for spectators so watching stays read-only and doesn't add them as a member.
     const spectating = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("spectate") === "1";
@@ -544,8 +580,10 @@ export default function RoomPage() {
       socket.off("reactionsUpdate");
       socket.off("messageEdited");
       socket.off("messageDeleted");
-      socket.off("connect_error");
+      socket.off("connect_error", onConnectError);
       socket.off("error");
+      typingTimers.forEach(clearTimeout);
+      typingTimers.clear();
       socket.off("rateLimited");
       socket.off("roomDeleted");
       socket.off("kicked");
@@ -611,7 +649,10 @@ export default function RoomPage() {
           }
         }
         const channels: Channel[] = (data.channels ?? []).filter((c: Channel) => !c.isSubDebate && !c.isSidebar);
-        if (channels.length > 0 && !activeChannel) {
+        // Read the ref, not state: this closure captured activeChannel at mount
+        // (always null), so a channel picked before the fetch returned got
+        // switched back to the first one.
+        if (channels.length > 0 && !activeChannelRef.current) {
           selectChannel(channels[0]);
           setMobileView("chat"); // on mobile, go straight to the chat after auto-join
         }
@@ -641,7 +682,7 @@ export default function RoomPage() {
       challengerStance?: string; challengedStance?: string;
       isTeam?: boolean; teamSize?: number; teamA?: string[]; teamB?: string[];
       sideAStance?: "affirmative" | "negative"; sideBStance?: "affirmative" | "negative";
-      isRapid?: boolean; categoryId?: string;
+      isRapid?: boolean; categoryId?: string; tournamentId?: string;
     }; }
     catch { return null; }
   })();
@@ -658,10 +699,18 @@ export default function RoomPage() {
     : [];
   useEffect(() => {
     if (isCompetitiveRoom && userId && matchParticipants.length && !matchParticipants.includes(userId)) setIsSpectator(true);
+    // A Training Grounds match belongs to whoever started it. Anyone else who
+    // opens its link watches; the server already refuses their messages and
+    // their Forfeit, which they were shown anyway.
+    if (isBotRoom && userId && roomMeta?.creatorId && roomMeta.creatorId !== userId) setIsSpectator(true);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isCompetitiveRoom, userId, (roomMeta as any)?.matchConfig]);
+  }, [isCompetitiveRoom, isBotRoom, userId, (roomMeta as any)?.matchConfig, roomMeta?.creatorId]);
   const isTeamMatch = !!parsedMatchConfig?.isTeam;
   const isRapidMatch = !!parsedMatchConfig?.isRapid;
+  // A bracket match: unranked, and its way back is the bracket, not Battle Grounds.
+  const tournamentHref = roomId.startsWith("trn-")
+    ? (parsedMatchConfig?.tournamentId ? `/tournaments/${parsedMatchConfig.tournamentId}` : "/tournaments")
+    : null;
   const myTeamSide: "A" | "B" | null = (() => {
     if (!isTeamMatch || !parsedMatchConfig || !userId) return null;
     if (parsedMatchConfig.teamA?.includes(userId)) return "A";
@@ -928,7 +977,7 @@ export default function RoomPage() {
 
   function leaveRoom() {
     if (inLiveRapid) { setLeaveConfirmOpen(true); return; }
-    router.push(isRapidMatch ? "/rapid" : "/lobby");
+    router.push(isRapidMatch ? "/rapid" : tournamentHref ?? "/lobby");
   }
 
   function confirmLeaveRapid() {
@@ -1072,9 +1121,14 @@ export default function RoomPage() {
     sidebarChannelRef.current = null;
     setSidebarMessages([]);
     setSidebarOpen(false);
+    // Each response is applied only if this channel is still the one open:
+    // switch quickly and a slower reply from the previous channel used to land
+    // last, putting its messages, polls and claims under the new channel.
+    const stillOpen = () => activeChannelRef.current?.id === channel.id;
     api(`${SERVER}/api/channels/${channel.id}/claims`)
       .then(r => r.json())
       .then(({ claims: claimsArr, credScores }: { claims: (ClaimInfo & { verdict?: string })[]; credScores: Record<string, CredScore> }) => {
+        if (!stillOpen() || !Array.isArray(claimsArr)) return;
         const claimsMap: Record<string, ClaimInfo> = {};
         claimsArr.forEach(c => { claimsMap[c.messageId] = { id: c.id, messageId: c.messageId, claimantId: c.claimantId, status: c.status, reasoning: c.verdict ?? undefined, challengeCount: c.challengeCount }; });
         setClaims(claimsMap);
@@ -1083,7 +1137,7 @@ export default function RoomPage() {
       .catch(() => {});
     api(`${SERVER}/api/channels/${channel.id}/polls`)
       .then(r => r.json())
-      .then((polls: Poll[]) => setActivePolls(polls))
+      .then((polls: Poll[]) => { if (stillOpen() && Array.isArray(polls)) setActivePolls(polls); })
       .catch(() => {});
     // Join the socket room for real-time messages
     const s = getSocket();
@@ -1091,7 +1145,7 @@ export default function RoomPage() {
     // Fetch history via HTTP — reliable regardless of socket timing
     api(`${SERVER}/api/channels/${channel.id}/messages`)
       .then(r => r.json())
-      .then((msgs: ChatMessage[]) => setMessages(msgs))
+      .then((msgs: ChatMessage[]) => { if (stillOpen() && Array.isArray(msgs)) setMessages(msgs); })
       .catch(() => {});
   }
 
@@ -1481,7 +1535,7 @@ export default function RoomPage() {
           <button
             onClick={leaveRoom}
             className="shrink-0 flex items-center gap-1 rounded-lg px-1.5 py-1 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-800 dark:hover:text-gray-200 transition-colors"
-            title={inLiveRapid ? "Leave the round (forfeits)" : isRapidMatch ? "Back to Rapid Fire" : "Back to Common Grounds"}
+            title={inLiveRapid ? "Leave the round (forfeits)" : isRapidMatch ? "Back to Rapid Fire" : tournamentHref ? "Back to the bracket" : "Back to Common Grounds"}
           >
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4 shrink-0">
               <path fillRule="evenodd" d="M11.78 5.22a.75.75 0 0 1 0 1.06L8.06 10l3.72 3.72a.75.75 0 1 1-1.06 1.06l-4.25-4.25a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" clipRule="evenodd" />
@@ -1731,13 +1785,15 @@ export default function RoomPage() {
 
       {/* Rapid Fire round discarded — no winner, no rating change */}
       {voidedReason && (
-        <div className="shrink-0 border-b border-gray-200 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-950/60 px-4 py-2.5">
+        // Capped and scrollable: with the aftermath and coach panels inside, the
+        // banner grew past a phone's height and pushed the thread off screen.
+        <div className="shrink-0 max-h-[60vh] overflow-y-auto border-b border-gray-200 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-950/60 px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">Round voided</span>
             <span className="text-xs text-gray-600 dark:text-gray-300">{voidedReason}</span>
-            <button onClick={() => router.push("/rapid")}
+            <button onClick={() => router.push(isRapidMatch ? "/rapid" : tournamentHref ?? "/compete")}
               className="ml-auto shrink-0 rounded-full bg-orange-700 px-3 py-1 text-[11px] font-semibold text-white shadow-glow transition-colors hover:bg-orange-600">
-              Find another →
+              {isRapidMatch ? "Find another →" : tournamentHref ? "Back to the bracket →" : "Back to Battle Grounds →"}
             </button>
           </div>
           {/* A voided round was still a debate — it can still have moved someone. */}
@@ -1859,7 +1915,7 @@ export default function RoomPage() {
             <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z" />
           </svg>
           <div className="flex flex-1 items-center gap-2 min-w-0 flex-wrap">
-            <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">{isBotRoom ? "Training Grounds Match" : "Battle Grounds Match"}</span>
+            <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">{isBotRoom ? "Training Grounds Match" : roomId.startsWith("trn-") ? "Tournament Match" : "Battle Grounds Match"}</span>
             <span className="text-[11px] text-gray-500 dark:text-gray-400">·</span>
             <span className="text-[11px] font-medium tabular-nums text-gray-500 dark:text-gray-400">{myTurnCount} / {winCondition.limit} exchanges</span>
             <div className="flex gap-0.5 ml-1">
@@ -1868,9 +1924,13 @@ export default function RoomPage() {
               ))}
             </div>
           </div>
+          {/* A spectator has no scores of their own and nothing to forfeit (the
+              server refuses it); these buttons only showed them errors. */}
+          {!isSpectator && <>
           <button onClick={() => setScorePanelOpen(true)}
             className="shrink-0 rounded-full border border-gray-300 px-2.5 py-0.5 text-[11px] font-semibold text-gray-600 transition-colors hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">Scores</button>
           <button onClick={() => triggerJudge(true)} className="shrink-0 rounded-full border border-red-800/50 px-2.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/20 transition-colors">Forfeit</button>
+          </>}
         </div>
       )}
       {(isBotRoom || isCompetitiveRoom) && matchState === "active" && winCondition.type === "time" && (
@@ -1879,7 +1939,7 @@ export default function RoomPage() {
             <path fillRule="evenodd" d="M1 8a7 7 0 1 1 14 0A7 7 0 0 1 1 8Zm7.75-4.25a.75.75 0 0 0-1.5 0V8c0 .414.336.75.75.75h3.25a.75.75 0 0 0 0-1.5h-2.5v-3.5Z" clipRule="evenodd" />
           </svg>
           <div className="flex flex-1 items-center gap-2 min-w-0">
-            <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">{isBotRoom ? "Training Grounds Match" : "Battle Grounds Match"}</span>
+            <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">{isBotRoom ? "Training Grounds Match" : roomId.startsWith("trn-") ? "Tournament Match" : "Battle Grounds Match"}</span>
             <span className="text-[11px] text-gray-500 dark:text-gray-400">·</span>
             {timeLeft !== null && (
               <span className={`text-[11px] font-mono font-bold tabular-nums ${timeLeft <= 30 ? "text-red-600 dark:text-red-400" : "text-gray-700 dark:text-gray-200"}`}>
@@ -1895,9 +1955,13 @@ export default function RoomPage() {
               )}
             </div>
           </div>
+          {/* A spectator has no scores of their own and nothing to forfeit (the
+              server refuses it); these buttons only showed them errors. */}
+          {!isSpectator && <>
           <button onClick={() => setScorePanelOpen(true)}
             className="shrink-0 rounded-full border border-gray-300 px-2.5 py-0.5 text-[11px] font-semibold text-gray-600 transition-colors hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">Scores</button>
           <button onClick={() => triggerJudge(true)} className="shrink-0 rounded-full border border-red-800/50 px-2.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/20 transition-colors">Forfeit</button>
+          </>}
         </div>
       )}
       {isBotRoom && matchState === "active" && winCondition.type === "proposition" && (
@@ -1909,7 +1973,7 @@ export default function RoomPage() {
             <span className="text-[11px] font-bold uppercase tracking-widest text-gray-600 dark:text-gray-400">Proposition Bar</span>
             <span className="text-[11px] text-gray-500 dark:text-gray-400">·</span>
             <span className="text-[11px] text-gray-500 dark:text-gray-400">win at {winCondition.threshold}%</span>
-            <button onClick={() => triggerJudge(true)} className="ml-auto shrink-0 rounded-full border border-red-800/50 px-2.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/20 transition-colors">Forfeit</button>
+            {!isSpectator && <button onClick={() => triggerJudge(true)} className="ml-auto shrink-0 rounded-full border border-red-800/50 px-2.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/20 transition-colors">Forfeit</button>}
           </div>
           {/* Sliding proposition bar */}
           <div className="flex items-center gap-2">
@@ -2063,17 +2127,21 @@ export default function RoomPage() {
                       <h2 className={`font-display text-2xl font-bold tracking-tight ${won ? "text-emerald-700 dark:text-emerald-300" : "text-red-600 dark:text-red-400"}`}>
                         {won ? "You Won!" : "You Lost"}
                       </h2>
-                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{isRapidMatch ? "Rapid Fire" : "Competitive Match"}</p>
+                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{isRapidMatch ? "Rapid Fire" : tournamentHref ? "Tournament match" : "Competitive Match"}</p>
                     </div>
                     <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
-                    <div className={`rounded-xl px-4 py-2.5 ring-1 ${won ? "bg-emerald-100 dark:bg-emerald-950/40 ring-emerald-900/40" : "bg-red-100 dark:bg-red-950/30 ring-red-900/30"}`}>
+                    {/* Bracket matches are unranked: no rating moves, so no
+                        "+0 → 0" box. The bracket is what advances. */}
+                    {tournamentHref ? (
+                      <p className="text-xs text-gray-600 dark:text-gray-300">{won ? "You advance in the bracket." : "You're out of this bracket."} Tournament matches are unranked.</p>
+                    ) : <div className={`rounded-xl px-4 py-2.5 ring-1 ${won ? "bg-emerald-100 dark:bg-emerald-950/40 ring-emerald-900/40" : "bg-red-100 dark:bg-red-950/30 ring-red-900/30"}`}>
                       {/* Rapid settles on its own ladder, so it isn't the Battle
                           Grounds "ELO" this label used to imply. */}
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">{isRapidMatch ? "Rapid rating" : "ELO Change"}</p>
                       <p className={`text-xl font-bold tabular-nums mt-0.5 ${myEloChange >= 0 ? "text-emerald-700 dark:text-emerald-300" : "text-red-600 dark:text-red-400"}`}>
                         {myEloChange >= 0 ? "+" : ""}{myEloChange} → {myEloAfter}
                       </p>
-                    </div>
+                    </div>}
                     {/* Closes the loop: whichever way the match went, ask if it moved them. */}
                     {/* Asked after every match fought over a curated claim, not
                         just Rapid ones. The component no-ops when the round has
@@ -2088,8 +2156,8 @@ export default function RoomPage() {
                         className="min-h-11 flex-1 rounded-xl border border-gray-300 py-2.5 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">
                         Review the tape
                       </button>
-                      <button onClick={() => router.push(isRapidMatch ? "/rapid" : "/compete")} className="min-h-11 flex-1 rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow transition-colors hover:bg-orange-600 active:scale-[0.98] motion-reduce:active:scale-100">
-                        {isRapidMatch ? "Find another →" : "Back to Battle Grounds"}
+                      <button onClick={() => router.push(isRapidMatch ? "/rapid" : tournamentHref ?? "/compete")} className="min-h-11 flex-1 rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow transition-colors hover:bg-orange-600 active:scale-[0.98] motion-reduce:active:scale-100">
+                        {isRapidMatch ? "Find another →" : tournamentHref ? "Back to the bracket" : "Back to Battle Grounds"}
                       </button>
                     </div>
                   </div>
@@ -2389,6 +2457,13 @@ export default function RoomPage() {
             disabled={locked} disabledReason={reason} holdReason={hold}
             placeholder={lastOpp ? `Reply to ${opp}…` : "Make your opening point…"}
             allowImages={false} allowMentions={false} />;
+        }
+        // Matches are judged on text, so an image scores nothing and an
+        // @-mention pinged people into someone else's round. Both are off in
+        // every match (the server refuses them too), not only Rapid.
+        if (isCompetitiveRoom) {
+          return <MessageInput onSend={sendMessage} onTyping={emitTyping} onStopTyping={emitStopTyping}
+            disabled={locked} disabledReason={reason} allowImages={false} allowMentions={false} />;
         }
         return <MessageInput onSend={sendMessage} onTyping={emitTyping} onStopTyping={emitStopTyping} disabled={locked} disabledReason={reason} members={onlineMembers.map(m => ({ id: m.userId, username: m.username }))} />;
       })()}
