@@ -21,6 +21,7 @@ import TurnBanner from "@/components/TurnBanner";
 import UserProfileModal from "@/components/UserProfileModal";
 import SidebarChat from "@/components/SidebarChat";
 import RapidAftermath from "@/components/RapidAftermath";
+import RapidThread, { type RapidSide } from "@/components/RapidThread";
 import MatchCoach from "@/components/MatchCoach";
 import SubDebateModal from "@/components/SubDebateModal";
 import ScoreBreakdownPanel from "@/components/ScoreBreakdownPanel";
@@ -640,10 +641,25 @@ export default function RoomPage() {
       challengerStance?: string; challengedStance?: string;
       isTeam?: boolean; teamSize?: number; teamA?: string[]; teamB?: string[];
       sideAStance?: "affirmative" | "negative"; sideBStance?: "affirmative" | "negative";
-      isRapid?: boolean;
+      isRapid?: boolean; categoryId?: string;
     }; }
     catch { return null; }
   })();
+
+  // Who is actually debating this match. Anyone else watches — whatever the
+  // URL says. Spectating used to be decided by ?spectate=1 alone, so someone
+  // who arrived by a link or the back button without it was treated as a
+  // player: an open composer, a move-on button, and a "You Lost" result screen
+  // showing the opponent's rating change as theirs.
+  const matchParticipants: string[] = parsedMatchConfig
+    ? (parsedMatchConfig.isTeam
+        ? [...(parsedMatchConfig.teamA ?? []), ...(parsedMatchConfig.teamB ?? [])]
+        : [parsedMatchConfig.challengerId, parsedMatchConfig.challengedId].filter((x): x is string => !!x))
+    : [];
+  useEffect(() => {
+    if (isCompetitiveRoom && userId && matchParticipants.length && !matchParticipants.includes(userId)) setIsSpectator(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCompetitiveRoom, userId, (roomMeta as any)?.matchConfig]);
   const isTeamMatch = !!parsedMatchConfig?.isTeam;
   const isRapidMatch = !!parsedMatchConfig?.isRapid;
   const myTeamSide: "A" | "B" | null = (() => {
@@ -921,6 +937,74 @@ export default function RoomPage() {
     getSocket().emit("rapidLeave", { roomName: roomId });
     router.push("/rapid");
   }
+
+  // ── Rapid: whose turn it is, and ending a round early ──────────────────────
+  // Mirrors rapidTurn / rapidForceEndCheck on the server, which has the final
+  // say; this only decides what to offer. FOR opens, then the two alternate.
+  const rapidSides: RapidSide[] = (() => {
+    const c = parsedMatchConfig;
+    if (!isRapidMatch || !c?.challengerId || !c?.challengedId) return [];
+    const stanceOf = (s?: string): RapidSide["stance"] => (s === "affirmative" ? "affirmative" : "negative");
+    const both: RapidSide[] = [
+      { id: c.challengerId, name: propLabels?.a ?? "Debater", stance: stanceOf(c.challengerStance) },
+      { id: c.challengedId, name: propLabels?.b ?? "Debater", stance: stanceOf(c.challengedStance) },
+    ];
+    return both.sort((x, y) => (x.stance === "affirmative" ? -1 : 0) - (y.stance === "affirmative" ? -1 : 0));
+  })();
+  const rapidOpponent = rapidSides.find((s) => s.id !== userId) ?? null;
+  const rapidTurn = (() => {
+    if (rapidSides.length !== 2) return null;
+    const ids = rapidSides.map((s) => s.id);
+    const said = messages.filter((m) => m.userId && ids.includes(m.userId) && m.type !== "deleted" && !m.deletedAt);
+    const last = said[said.length - 1];
+    const turnOf = last ? ids.find((id) => id !== last.userId)! : rapidSides[0].id;
+    const lastAt = new Date(last?.createdAt ?? (roomMeta as any)?.createdAt ?? Date.now()).getTime();
+    const count = (id: string) => said.filter((m) => m.userId === id).length;
+    return { turnOf, lastAt, count };
+  })();
+  const myRapidTurn = !!rapidTurn && rapidTurn.turnOf === userId;
+
+  const [forceEnds, setForceEnds] = useState<{ remaining: number; limit: number; quietMs: number } | null>(null);
+  const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
+  const [rapidClock, setRapidClock] = useState(() => Date.now());
+  const loadForceEnds = () => {
+    api(`${SERVER}/api/rapid/force-ends`).then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) setForceEnds(d); }).catch(() => {});
+  };
+  useEffect(() => {
+    if (!inLiveRapid) return;
+    loadForceEnds();
+    // "Gone quiet" is a matter of time passing, not of anything arriving.
+    const id = setInterval(() => setRapidClock(Date.now()), 5000);
+    return () => clearInterval(id);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inLiveRapid]);
+
+  const rapidQuiet = !!rapidTurn && !!rapidOpponent && rapidTurn.turnOf === rapidOpponent.id
+    && rapidClock - rapidTurn.lastAt >= (forceEnds?.quietMs ?? 120_000);
+  const rapidFloorMet = !!rapidTurn && !!rapidOpponent
+    && rapidTurn.count(userId) >= RAPID_FLOOR && rapidTurn.count(rapidOpponent.id) >= RAPID_FLOOR;
+  // Offered once it could apply: they've gone quiet, or you've both made the
+  // floor and they've answered your last point. Shown but disabled when the
+  // day's early endings are spent, so the limit is visible rather than mysterious.
+  const showForceEnd = inLiveRapid && (rapidQuiet || (rapidFloorMet && myRapidTurn));
+  const forceEndSpent = !rapidQuiet && (forceEnds?.remaining ?? 1) <= 0;
+
+  function confirmForceEnd() {
+    setForceConfirmOpen(false);
+    getSocket().emit("rapidForceEnd", { roomName: roomId });
+    setTimeout(loadForceEnds, 1500);
+  }
+
+  // The claim's category, for the post header.
+  const [categoryLabel, setCategoryLabel] = useState<string | null>(null);
+  useEffect(() => {
+    const cat = parsedMatchConfig?.categoryId;
+    if (!isRapidMatch || !cat) return;
+    api(`${SERVER}/api/topics`).then((r) => r.json())
+      .then((d: { id: string; label: string }[]) => setCategoryLabel(Array.isArray(d) ? d.find((c) => c.id === cat)?.label ?? null : null))
+      .catch(() => {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRapidMatch, parsedMatchConfig?.categoryId]);
 
   async function triggerJudge(forfeit: boolean, forcedWinner?: "human" | "bot") {
     if (isSpectator) return; // spectators never drive match completion
@@ -1341,9 +1425,11 @@ export default function RoomPage() {
 
   return (
     <div className="flex h-full overflow-hidden">
-      {/* A live Rapid round is a focused duel, and every nav link out of it
-          would forfeit without asking. The way out is Leave, which does ask. */}
-      {inLiveRapid ? null : roomId.startsWith("arena-")
+      {/* A Rapid round is a focused duel with its own way out (the header's
+          Leave / Rapid button — Leave asks, since leaving a live round forfeits).
+          The group-room sidebar ("Common Grounds") doesn't belong around it,
+          for players or spectators, live or finished. */}
+      {isRapidMatch ? null : roomId.startsWith("arena-")
         ? <ArenaSidebar mobileOpen={mobileSidebarOpen} onMobileClose={() => setMobileSidebarOpen(false)} />
         : <Sidebar activeRoomName={roomId} mobileOpen={mobileSidebarOpen} onMobileClose={() => setMobileSidebarOpen(false)} />
       }
@@ -1723,6 +1809,19 @@ export default function RoomPage() {
                   }`}>
                   {moveOnMine ? "Waiting for them…" : moveOnTheirs ? "Agree to move on →" : "Move on →"}
                 </button>
+                {/* Ending it alone, when they won't agree. Limited — see
+                    rapidForceEndCheck on the server. */}
+                {showForceEnd && (
+                  <button onClick={() => setForceConfirmOpen(true)} disabled={forceEndSpent}
+                    title={forceEndSpent
+                      ? `You've used today's ${forceEnds?.limit ?? 3} early endings`
+                      : rapidQuiet
+                        ? "They've stopped replying — end the round on the bar"
+                        : `They won't agree? End it on the bar. ${forceEnds?.remaining ?? "?"} of ${forceEnds?.limit ?? 3} left today.`}
+                    className="shrink-0 rounded-full border border-gray-300 px-2.5 py-1 text-[11px] font-semibold text-gray-600 transition-colors hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">
+                    {rapidQuiet ? "They've gone quiet · End now" : `End now · ${forceEnds?.remaining ?? "–"} left`}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1867,6 +1966,8 @@ export default function RoomPage() {
               const heading = matchResult.isTeam
                 ? `Team ${matchResult.winningSide} Wins`
                 : `${onlineMembers.find(m => m.userId === matchResult.winnerId)?.username
+                    // The bar's labels name both sides even after they've left the room.
+                    ?? (matchResult.winnerId === matchResult.challengerId ? propLabels?.a : propLabels?.b)
                     ?? (matchResult.winnerId === matchResult.challengerId ? "Challenger" : "Opponent")} Wins`;
               return (
                 <div className="absolute inset-0 z-20 flex overflow-y-auto p-4 bg-gray-50/85 dark:bg-gray-950/85 backdrop-blur-sm">
@@ -1881,11 +1982,11 @@ export default function RoomPage() {
                     </div>
                     <div>
                       <h2 className="font-display text-2xl font-bold tracking-tight text-gray-900 dark:text-white">{heading}</h2>
-                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{matchResult.isTeam ? "Team match" : "1v1 match"} · you spectated</p>
+                      <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{matchResult.isTeam ? "Team match" : isRapidMatch ? "Rapid Fire round" : "1v1 match"} · you spectated</p>
                     </div>
                     <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
-                    <button onClick={() => router.push("/compete")} className="w-full rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow hover:bg-orange-600 transition-colors active:scale-[0.98] motion-reduce:active:scale-100">
-                      Back to Battle Grounds
+                    <button onClick={() => router.push(isRapidMatch ? "/rapid" : "/compete")} className="w-full rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow hover:bg-orange-600 transition-colors active:scale-[0.98] motion-reduce:active:scale-100">
+                      {isRapidMatch ? "Back to Rapid Fire" : "Back to Battle Grounds"}
                     </button>
                   </div>
                 </div>
@@ -2061,8 +2162,9 @@ export default function RoomPage() {
             </div>
           ) : (
             <>
-              {/* Competitive: topic + stances banner */}
-              {isCompetitiveRoom && parsedMatchConfig?.topic && (
+              {/* Competitive: topic + stances banner (Rapid carries the claim
+                  in the post at the top of its thread instead) */}
+              {isCompetitiveRoom && !isRapidMatch && parsedMatchConfig?.topic && (
                 <div className="shrink-0 border-b border-gray-200 dark:border-gray-800 bg-gray-50/60 dark:bg-gray-950/60 px-4 py-2.5 flex items-center gap-2.5">
                   <svg viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5 shrink-0 text-gray-400 dark:text-gray-500">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z" />
@@ -2115,7 +2217,24 @@ export default function RoomPage() {
                   debaters may challenge — a spectator's challenge would be a
                   vote on the outcome. Rapid also drops the lifetime credibility
                   chip, which read as a rival score to the bar. */}
-              <ChatWindow messages={messages} currentUsername={username} currentUserId={userId} isAdmin={isAdmin} messageRefs={messageRefs} streamingMsgs={streamingMsgs} claims={claims} credibilityScores={isRapidMatch ? undefined : credibilityScores} positions={activePositions} stances={activeStances}
+              {isRapidMatch && parsedMatchConfig?.topic ? (
+                // A Rapid round is a post and its replies, not a chat: the
+                // claim on top, the two debaters taking turns beneath it.
+                <RapidThread
+                  topic={parsedMatchConfig.topic}
+                  categoryLabel={categoryLabel}
+                  startedAt={(roomMeta as any)?.createdAt ?? null}
+                  sides={rapidSides}
+                  messages={messages}
+                  claims={claims}
+                  currentUserId={userId}
+                  onChallenge={inLiveRapid ? challengeClaim : undefined}
+                  typingName={rapidSides.find((s) => s.id !== userId && typingUsers.has(s.id))?.name ?? null}
+                  messageRefs={messageRefs}
+                  endRef={bottomRef}
+                />
+              ) : (
+              <ChatWindow messages={messages} currentUsername={username} currentUserId={userId} isAdmin={isAdmin} messageRefs={messageRefs} streamingMsgs={streamingMsgs} claims={claims} credibilityScores={credibilityScores} positions={activePositions} stances={activeStances}
                 onStakeClaim={isOpinionated || isCompetitiveRoom ? undefined : stakeClaim}
                 onChallengeClaim={isOpinionated || (isCompetitiveRoom && (isSpectator || !myStanceInMatch || matchState !== "active")) ? undefined : challengeClaim}
                 onUserClick={(uid, uname) => setProfileModal({ userId: uid, username: uname })}
@@ -2123,7 +2242,8 @@ export default function RoomPage() {
                 onReact={handleReact}
                 onEdit={isCompetitiveRoom ? undefined : handleEditMessage}
                 onDelete={isCompetitiveRoom && !isAdmin ? undefined : handleDeleteMessage} />
-              <div ref={bottomRef} />
+              )}
+              {!isRapidMatch && <div ref={bottomRef} />}
             </>
           )}
         </div>
@@ -2180,8 +2300,8 @@ export default function RoomPage() {
           by another name. */}
       {!isRapidMatch && <FunctionsBar onSummarize={() => setSummarizeModalOpen(true)} summarizing={summarizing} />}
 
-      {/* Typing indicator */}
-      {typingUsers.size > 0 && (() => {
+      {/* Typing indicator (Rapid shows it in the thread, as "is replying…") */}
+      {typingUsers.size > 0 && !isRapidMatch && (() => {
         const names = Array.from(typingUsers.values());
         const label = names.length === 1
           ? `${names[0]} is typing`
@@ -2255,12 +2375,44 @@ export default function RoomPage() {
             ? `${debateTurn?.currentSpeakerName} has the floor`
             : "Claim the floor above to speak"
           : undefined;
+        if (isRapidMatch) {
+          // Turn-based, text only, no @-mentions or @Claude. Off-turn you can
+          // still draft; only sending waits.
+          const opp = rapidOpponent?.name ?? "your opponent";
+          const hold = !locked && rapidTurn && !myRapidTurn
+            ? (rapidTurn.count(userId) + (rapidOpponent ? rapidTurn.count(rapidOpponent.id) : 0) === 0
+                ? `${opp} opens`
+                : `${opp}'s turn`)
+            : undefined;
+          const lastOpp = [...messages].reverse().find((m) => m.userId && m.userId === rapidOpponent?.id);
+          return <MessageInput onSend={sendMessage} onTyping={emitTyping} onStopTyping={emitStopTyping}
+            disabled={locked} disabledReason={reason} holdReason={hold}
+            placeholder={lastOpp ? `Reply to ${opp}…` : "Make your opening point…"}
+            allowImages={false} allowMentions={false} />;
+        }
         return <MessageInput onSend={sendMessage} onTyping={emitTyping} onStopTyping={emitStopTyping} disabled={locked} disabledReason={reason} members={onlineMembers.map(m => ({ id: m.userId, username: m.username }))} />;
       })()}
 
       {summarizeModalOpen && (
         <SummarizeModal onConfirm={summarize} onClose={() => setSummarizeModalOpen(false)} />
       )}
+
+      {forceConfirmOpen && (() => {
+        const mine = Math.round((parsedMatchConfig?.challengerId === userId ? propPriceA : 1 - propPriceA) * 100);
+        const standing = Math.abs(mine - 50) < 2 ? "it's dead level, so it would be void" : mine > 50 ? `you lead at ${mine}%` : `you trail at ${mine}%`;
+        return (
+          <ConfirmModal
+            title="End the round now?"
+            message={`It settles on the bar as if you'd both moved on — right now ${standing}. ${rapidQuiet
+              ? "They've stopped replying, so this doesn't count toward your daily limit."
+              : `Uses 1 of your ${forceEnds?.limit ?? 3} early endings today.`}`}
+            confirmLabel="End on the bar"
+            danger={false}
+            onConfirm={confirmForceEnd}
+            onCancel={() => setForceConfirmOpen(false)}
+          />
+        );
+      })()}
 
       {leaveConfirmOpen && (
         <ConfirmModal

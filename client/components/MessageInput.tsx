@@ -16,9 +16,17 @@ interface Props {
   disabled?: boolean;
   disabledReason?: string;
   members?: Member[];
+  // Sending is paused but writing isn't — set while it's the other side's turn
+  // in a turn-based round, so you can draft your reply as their point comes in.
+  // The text shows on the Send button and in the placeholder.
+  holdReason?: string;
+  placeholder?: string;
+  allowImages?: boolean;
+  // @-autocomplete, including the @Claude suggestion.
+  allowMentions?: boolean;
 }
 
-export default function MessageInput({ onSend, onTyping, onStopTyping, disabled, disabledReason, members = [] }: Props) {
+export default function MessageInput({ onSend, onTyping, onStopTyping, disabled, disabledReason, members = [], holdReason, placeholder, allowImages = true, allowMentions = true }: Props) {
   const [value, setValue] = useState("");
   const [imageError, setImageError] = useState("");
   const [mentionQuery, setMentionQuery] = useState<string | null>(null); // null = closed, string = partial username
@@ -53,6 +61,7 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
   }, [mentionQuery, members]);
 
   function checkMention(text: string, cursorPos: number) {
+    if (!allowMentions) return;
     const before = text.slice(0, cursorPos);
     const match = before.match(/@(\w*)$/);
     if (match) {
@@ -81,7 +90,7 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
   function submit(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = value.trim();
-    if (!trimmed) return;
+    if (!trimmed || holdReason) return;
     isTyping.current = false;
     if (stopTypingTimer.current) clearTimeout(stopTypingTimer.current);
     onStopTyping?.();
@@ -104,7 +113,7 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       const trimmed = value.trim();
-      if (trimmed) {
+      if (trimmed && !holdReason) {
         isTyping.current = false;
         if (stopTypingTimer.current) clearTimeout(stopTypingTimer.current);
         onStopTyping?.();
@@ -200,7 +209,7 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
         )}
 
         {/* Photo button */}
-        <button
+        {allowImages && <button
           type="button"
           onClick={() => { setImageError(""); fileRef.current?.click(); }}
           className="shrink-0 rounded-xl p-2.5 text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-700 dark:hover:text-gray-300 transition-colors"
@@ -209,24 +218,25 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
             <path fillRule="evenodd" d="M1 5.25A2.25 2.25 0 0 1 3.25 3h13.5A2.25 2.25 0 0 1 19 5.25v9.5A2.25 2.25 0 0 1 16.75 17H3.25A2.25 2.25 0 0 1 1 14.75v-9.5Zm1.5 5.81v3.69c0 .414.336.75.75.75h13.5a.75.75 0 0 0 .75-.75v-2.69l-2.22-2.219a.75.75 0 0 0-1.06 0l-1.91 1.909-.48-.480a.75.75 0 0 0-1.06 0L6.75 13.09l-1.96-1.96a.75.75 0 0 0-1.06 0L2.5 11.06Zm9.25-7.56a.75.75 0 0 0-.75.75v.008l.008.007A.75.75 0 0 0 11.75 9a.75.75 0 0 0 .742-.635V8.25a.75.75 0 0 0-.742-.75ZM11 5.25a1.5 1.5 0 1 1 3 0 1.5 1.5 0 0 1-3 0Z" clipRule="evenodd" />
           </svg>
-        </button>
+        </button>}
 
         <textarea
           ref={textareaRef}
           value={value}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          placeholder="Message… (Enter to send, @ to mention)"
+          placeholder={holdReason ? `${holdReason}…` : placeholder ?? "Message… (Enter to send, @ to mention)"}
           rows={1}
           className="flex-1 resize-none rounded-xl bg-gray-100 dark:bg-gray-800 px-4 py-2.5 text-base md:text-sm text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 outline-none ring-1 ring-gray-300 dark:ring-gray-700 focus:ring-2 focus:ring-brand-green"
           style={{ maxHeight: "8rem", overflowY: "auto" }}
         />
         <button
           type="submit"
+          title={holdReason}
           className="rounded-xl bg-orange-700 px-4 py-2.5 text-sm font-semibold text-white shadow-glow transition-colors hover:bg-orange-600 disabled:opacity-40 disabled:shadow-none"
-          disabled={!value.trim()}
+          disabled={!value.trim() || !!holdReason}
         >
-          Send
+          {holdReason ? "Their turn" : "Send"}
         </button>
       </form>
     </div>

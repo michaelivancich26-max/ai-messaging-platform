@@ -744,7 +744,7 @@ const EVENT_TIER: Record<string, keyof typeof SOCKET_TIERS> = {
   sendInvite: "write", respondInvite: "write",
   rapidQueueJoin: "write",
   typing: "light", stopTyping: "light", claimFloor: "light", passTurn: "light",
-  rapidMoveOn: "light", rapidMoveOnCancel: "light", rapidQueueLeave: "light", rapidLeave: "light",
+  rapidMoveOn: "light", rapidMoveOnCancel: "light", rapidQueueLeave: "light", rapidLeave: "light", rapidForceEnd: "light",
 };
 // Connection-critical: a client re-emits these on every (re)connect to re-attach to
 // its room/channel, and a dropped one silently detaches the user (they stop getting
@@ -873,6 +873,22 @@ io.on("connection", (socket) => {
     if (!votes?.delete(socketUser.id)) return;
     if (!votes.size) rapidMoveOnVotes.delete(roomName);
     io.to(roomName).emit("rapidMoveOnWithdrawn", { roomName, by: socketUser.id });
+  });
+
+  // Ending a round alone, when the other side won't agree to move on. Settles
+  // on the bar like a mutual move-on, within the limits in rapidForceEndCheck.
+  socket.on("rapidForceEnd", async (payload: { roomName?: string }) => {
+    const roomName = payload?.roomName;
+    if (!roomName) return;
+    try {
+      const state = await loadActiveRapid(roomName);
+      if (!state) return;
+      if (socketUser.id !== state.match.challengerId && socketUser.id !== state.match.challengedId) return;
+      const check = await rapidForceEndCheck(state, socketUser.id);
+      if (!check.ok) { socket.emit("error", { message: check.message }); return; }
+      rapidMoveOnVotes.delete(roomName);
+      await settleRapidOnBar(roomName, { by: socketUser.id, reason: check.reason });
+    } catch (e) { console.error("[rapidForceEnd]", e); }
   });
 
   // Walking out of a round. "Leaving forfeits" was only enforced on socket
@@ -1423,6 +1439,12 @@ io.on("connection", (socket) => {
         // agree to end it the round is 'closing' while its last verdicts come in,
         // and a message slipped into that gap would be judged in time to count
         // against an opponent who has already stopped.
+        // Text only: an image would take a turn and count toward the message
+        // floor without ever being scored.
+        if (match?.isRapid && isImage) {
+          socket.emit("error", { message: "Rapid rounds are text only." });
+          return;
+        }
         if (match?.isRapid) {
           const st = await prisma.$queryRawUnsafe<{ status: string }[]>(
             `SELECT status FROM "CompetitiveMatch" WHERE "roomName"=$1 LIMIT 1`, room.name,
@@ -1506,10 +1528,28 @@ io.on("connection", (socket) => {
           }
         }
 
-        const message = await prisma.message.create({
-          data: { content, senderType: SenderType.HUMAN, roomId: room.id, userId: user.id, channelId: channelId ?? null },
-          include: { user: true },
-        });
+        const messageData = { content, senderType: SenderType.HUMAN, roomId: room.id, userId: user.id, channelId: channelId ?? null };
+        let message;
+        if (match?.isRapid) {
+          // A Rapid round is a thread of point and counterpoint: the side
+          // arguing FOR opens, then you alternate. Checked and written under a
+          // per-room lock, or two quick sends would both see "your turn".
+          message = await prisma.$transaction(async (tx) => {
+            await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `rapid-turn:${room.name}`);
+            const cm = await tx.$queryRawUnsafe<any[]>(`SELECT * FROM "CompetitiveMatch" WHERE "roomName"=$1 LIMIT 1`, room.name);
+            if (cm[0]) {
+              const turn = await rapidTurn(cm[0], room.id, tx);
+              if (turn.turnOf !== user.id) return null;
+            }
+            return tx.message.create({ data: messageData, include: { user: true } });
+          });
+          if (!message) {
+            socket.emit("error", { message: "It's your opponent's turn — wait for their reply." });
+            return;
+          }
+        } else {
+          message = await prisma.message.create({ data: messageData, include: { user: true } });
+        }
 
         const emitTarget = channelId ? `channel:${channelId}` : roomId;
         // Live broadcast doesn't pass through mapMessages, so it needs the same
@@ -1587,8 +1627,11 @@ io.on("connection", (socket) => {
           if (!isCompetitiveRoom && /@claude\b/i.test(content)) {
             respondToMention(content, channelId ?? roomId, aiDeps);
           }
-          // Notify @mentioned users (excluding @claude handled above)
-          const mentionMatches = content.match(/@(\w+)/gi);
+          // Notify @mentioned users (excluding @claude handled above). Not from
+          // a match: a debater @-ing anyone at all sent them a notification
+          // naming the room by its raw id ("#comp-qab12c-xyz12") that dropped
+          // them into someone else's round.
+          const mentionMatches = isCompetitiveRoom ? null : content.match(/@(\w+)/gi);
           if (mentionMatches) {
             const names = [...new Set(mentionMatches.map((m: string) => m.slice(1).toLowerCase()))]
               .filter((u: string) => u !== "claude" && u !== socketUser.username.toLowerCase());
@@ -1628,6 +1671,12 @@ io.on("connection", (socket) => {
       if (target.id === socketUser.id) { socket.emit("inviteError", { targetUsername, message: "You can't invite yourself." }); return; }
       const room = await prisma.room.findUnique({ where: { name: roomName } });
       if (!room) { socket.emit("inviteError", { targetUsername, message: "Room not found." }); return; }
+      // A match is between the people already in it, and accepting an invite
+      // makes you a member — of someone else's round.
+      if (room.name.startsWith("comp-") || room.name.startsWith("arena-")) {
+        socket.emit("inviteError", { targetUsername, message: "You can't invite people into a match." });
+        return;
+      }
       // Only someone admitted to the room may invite others to it — otherwise an
       // outsider could spam invites referencing a room (including a private one)
       // they have no part in. Public rooms stay invitable by anyone in them.
@@ -1676,6 +1725,21 @@ io.on("connection", (socket) => {
     const ALLOWED = ["👍","👎","❤️","😂","🔥","🤔"];
     if (!ALLOWED.includes(emoji)) return;
     try {
+      // The room comes from the message, not the payload. This had no access
+      // check and broadcast to whatever roomName it was handed, so anyone could
+      // react in a private room or DM they weren't in, or push reaction events
+      // into any room. And nobody reacts inside a Rapid round: the two debaters
+      // are scored by the bar, and a spectator's 👎 on one side is heckling.
+      const msg = await prisma.message.findUnique({ where: { id: messageId }, select: { roomId: true, channelId: true } });
+      if (!msg) return;
+      const rxRoom = await prisma.room.findUnique({ where: { id: msg.roomId } });
+      if (!rxRoom || !(await userMayAccessRoom(socketUser.id, socket.rooms, rxRoom as any))) return;
+      if (rxRoom.name.startsWith("comp-")) {
+        const rxMatch = await matchContext(rxRoom.id);
+        if (rxMatch?.isRapid || (rxMatch && !rxMatch.participants.includes(socketUser.id))) return;
+      }
+      roomName = rxRoom.name;
+      channelId = msg.channelId;
       const existing = await prisma.$queryRawUnsafe<any[]>(
         `SELECT id FROM "Reaction" WHERE "messageId" = $1 AND "userId" = $2 AND "emoji" = $3`,
         messageId, socketUser.id, emoji
@@ -1787,6 +1851,8 @@ io.on("connection", (socket) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
       if (!room) return;
+      // Polls are a group-room feature; a match has nothing to vote on.
+      if (room.name.startsWith("comp-")) return;
       // Don't let an outsider inject polls into a DM or private room they were
       // never admitted to. (Combined with the closePoll owner gate, this also
       // shuts the door on priming the "Should this debate be structured?" poll
@@ -2037,6 +2103,9 @@ io.on("connection", (socket) => {
 
   socket.on("setPosition", async ({ roomId, position, channelId }: { roomId: string; position: string; channelId?: string }) => {
     if (!position?.trim()) return;
+    // In a match your side was dealt by the pairing; a self-chosen position tag
+    // beside it would contradict it.
+    if (roomId?.startsWith("comp-")) return;
     try {
       if (channelId) {
         if (!channelPositions.has(channelId)) channelPositions.set(channelId, new Map());
@@ -2497,6 +2566,14 @@ app.post("/api/rooms/:name/join", async (req, res) => {
       where: { userId_roomId: { userId, roomId: room.id } },
     });
 
+    // A match's members are its debaters, made when it was paired. Anyone else
+    // reaching one — a link, a back button, a URL without ?spectate=1 — used to
+    // be made a member here, which counted the round into their stats and let
+    // the room treat them as a player. They watch.
+    if (!existing && room.name.startsWith("comp-")) {
+      return res.json({ ok: true, role: "SPECTATOR" });
+    }
+
     // Membership is access, so this has to gate exactly like the socket's
     // joinRoom does. It used to gate on nothing at all: any signed-in user could
     // POST any room name — DM or private — and be handed a PARTICIPANT row.
@@ -2563,7 +2640,9 @@ app.post("/api/rooms/:name/leave", async (req, res) => {
 
 app.get("/api/rooms", async (_req, res) => {
   const rooms = await prisma.room.findMany({
-    where: { isDM: false },
+    // Group rooms. Match and bot rooms have their own surfaces, and listing
+    // them here handed out every round under its raw id.
+    where: { isDM: false, NOT: [{ name: { startsWith: "comp-" } }, { name: { startsWith: "arena-" } }] },
     orderBy: { createdAt: "desc" },
     take: 50,
     include: { _count: { select: { messages: true } } },
@@ -3741,6 +3820,15 @@ const RAPID_VERDICT_WAIT_MS = 8000;
 const rapidDisconnects = new Map<string, ReturnType<typeof setTimeout>>();
 const RAPID_RECONNECT_GRACE_MS = 15_000;
 
+// Ending a round without the other side's agreement ("End now"). It settles on
+// the bar exactly as a mutual move-on would, so it is limited: it opens once
+// both sides have made the message floor (and only on your turn — they have
+// answered your last point), or when the opponent has gone quiet on their turn.
+// Ends against an opponent who is still arguing are capped per day; ending on
+// someone who has stopped replying isn't abuse, so it doesn't count.
+const RAPID_QUIET_MS = 2 * 60_000;
+const RAPID_FORCE_END_DAILY = 3;
+
 interface RapidPairing {
   roomName: string;
   topic: string;
@@ -3946,10 +4034,11 @@ async function voidRapidRound(roomName: string, reason: string): Promise<void> {
   io.to(roomName).emit("rapidRoundVoided", { roomName, reason });
 }
 
-// Both players pressing "move on" is the only thing that ends a round on the
-// bar. Whoever leads takes it; dead level, or short of the message floor, and
+// A round ends on the bar when both players press "move on", or when one of
+// them ends it alone under the limits in rapidForceEndCheck (`forced`). Either
+// way whoever leads takes it; dead level, or short of the message floor, and
 // it's voided.
-async function settleRapidOnBar(roomName: string): Promise<void> {
+async function settleRapidOnBar(roomName: string, forced?: { by: string; reason: "active" | "quiet" }): Promise<void> {
   try {
     const state = await loadActiveRapid(roomName);
     if (!state) return;
@@ -3960,8 +4049,25 @@ async function settleRapidOnBar(roomName: string): Promise<void> {
     // different winner.
     if (!(await claimRapidRound(roomName))) return;
 
+    let endedBy = "";
+    if (forced) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE "CompetitiveMatch" SET "forcedEndBy"=$2, "forcedEndReason"=$3, "forcedEndAt"=NOW() WHERE "roomName"=$1`,
+        roomName, forced.by, forced.reason,
+      );
+      const names = await prisma.$queryRawUnsafe<{ id: string; username: string }[]>(
+        `SELECT id, username FROM "User" WHERE id = ANY($1::text[])`, [match.challengerId, match.challengedId],
+      );
+      const nameOf = (id: string) => names.find((n) => n.id === id)?.username ?? "A debater";
+      const other = forced.by === match.challengerId ? match.challengedId : match.challengerId;
+      endedBy = forced.reason === "quiet"
+        ? `${nameOf(other)} stopped replying, so ${nameOf(forced.by)} ended the round.`
+        : `${nameOf(forced.by)} ended the round without ${nameOf(other)}'s agreement.`;
+    }
+    const howItEnded = forced ? endedBy : "You both agreed to move on.";
+
     if (await rapidBelowFloor(state)) {
-      await voidRapidRound(roomName, `The round ended before ${RAPID_MIN_MESSAGES} messages each — no result.`);
+      await voidRapidRound(roomName, `${forced ? `${endedBy} ` : ""}The round ended before ${RAPID_MIN_MESSAGES} messages each — no result.`);
       return;
     }
 
@@ -3981,7 +4087,7 @@ async function settleRapidOnBar(roomName: string): Promise<void> {
     const priceA = Number(propRows[0]?.priceA ?? 0.5);
 
     if (Math.abs(priceA - 0.5) < TIE_EPSILON) {
-      await voidRapidRound(roomName, "The bar was dead level when you both moved on — no result.");
+      await voidRapidRound(roomName, `${howItEnded} The bar was dead level — no result.`);
       return;
     }
 
@@ -3990,7 +4096,9 @@ async function settleRapidOnBar(roomName: string): Promise<void> {
     const lead = Math.round((winnerId === match.challengerId ? priceA : 1 - priceA) * 100);
     await completeCompetitiveMatch(
       roomName, winnerId,
-      `Ahead on the proposition bar at ${lead}% when you both agreed to move on.`,
+      forced
+        ? `${endedBy} The leader on the bar takes it, at ${lead}%.`
+        : `Ahead on the proposition bar at ${lead}% when you both agreed to move on.`,
     ).catch(() => null);
   } catch (e) { console.error("[settleRapidOnBar]", e); }
 }
@@ -4042,6 +4150,67 @@ async function waitForVerdicts(roomId: string, timeoutMs: number): Promise<void>
     if (!rows[0]?.n) return;
     await new Promise((r) => setTimeout(r, 400));
   }
+}
+
+// Whose turn it is in a Rapid round. A round reads like a comment thread: the
+// side arguing FOR opens, then the two alternate, each reply answering the one
+// before. Derived from the transcript itself rather than kept in memory, so it
+// survives a restart and can't drift from what's on screen.
+interface RapidTurn { turnOf: string; lastAuthorId: string | null; lastAt: Date; counts: Record<string, number> }
+async function rapidTurn(match: any, roomId: string, db: any = prisma): Promise<RapidTurn> {
+  const a = match.challengerId as string, b = match.challengedId as string;
+  const opener = match.challengedStance === "affirmative" && match.challengerStance !== "affirmative" ? b : a;
+  const rows = await db.$queryRawUnsafe(
+    `SELECT "userId", "createdAt" FROM "Message"
+      WHERE "roomId" = $1 AND "userId" = ANY($2::text[]) AND "deletedAt" IS NULL
+      ORDER BY "createdAt" DESC, id DESC`,
+    roomId, [a, b],
+  ) as { userId: string; createdAt: Date }[];
+  const counts: Record<string, number> = { [a]: 0, [b]: 0 };
+  for (const r of rows) counts[r.userId] = (counts[r.userId] ?? 0) + 1;
+  const last = rows[0] ?? null;
+  return {
+    turnOf: last ? (last.userId === a ? b : a) : opener,
+    lastAuthorId: last?.userId ?? null,
+    lastAt: last?.createdAt ?? new Date(match.createdAt ?? Date.now()),
+    counts,
+  };
+}
+
+async function rapidForceEndsToday(userId: string): Promise<number> {
+  const rows = await prisma.$queryRawUnsafe<{ n: number }[]>(
+    `SELECT COUNT(*)::int AS n FROM "CompetitiveMatch"
+      WHERE "forcedEndBy" = $1 AND "forcedEndReason" = 'active' AND "forcedEndAt" > NOW() - INTERVAL '24 hours'`,
+    userId,
+  );
+  return rows[0]?.n ?? 0;
+}
+
+// May `userId` end this round without agreement, and on what grounds?
+type ForceEndCheck = { ok: true; reason: "active" | "quiet" } | { ok: false; message: string };
+async function rapidForceEndCheck(state: ActiveRapid, userId: string): Promise<ForceEndCheck> {
+  const { match, roomId } = state;
+  const opponent = userId === match.challengerId ? match.challengedId : match.challengerId;
+  const turn = await rapidTurn(match, roomId);
+
+  // They've stopped replying on their own turn. Not a cap matter: you're not
+  // overruling someone, you're unsticking a round they walked away from.
+  if (turn.turnOf === opponent && Date.now() - new Date(turn.lastAt).getTime() >= RAPID_QUIET_MS) {
+    return { ok: true, reason: "quiet" };
+  }
+  if ((turn.counts[userId] ?? 0) < RAPID_MIN_MESSAGES || (turn.counts[opponent] ?? 0) < RAPID_MIN_MESSAGES) {
+    return { ok: false, message: `You can end it once you've both made ${RAPID_MIN_MESSAGES} points — or if they stop replying for 2 minutes.` };
+  }
+  // Ending right after your own point would deny them the reply the format
+  // promises — post a closing jab, then shut the door. On your turn, everything
+  // you've said has been answered.
+  if (turn.turnOf !== userId) {
+    return { ok: false, message: "Let them answer your last point first." };
+  }
+  if ((await rapidForceEndsToday(userId)) >= RAPID_FORCE_END_DAILY) {
+    return { ok: false, message: `You've used today's ${RAPID_FORCE_END_DAILY} early endings. Move on together, or Leave (which forfeits).` };
+  }
+  return { ok: true, reason: "active" };
 }
 
 interface ActiveRapid { match: any; roomId: string }
@@ -4619,6 +4788,19 @@ app.get("/api/rapid/leaderboard", async (_req, res) => {
 // rapidElo and rapidRank, but it also computes credibility, medals and half a
 // dozen counts — far too heavy for a header that just needs a rating and a
 // record. Self only: it reads the caller, never a path param.
+// How many times today the caller can still end a round on an opponent who is
+// still arguing, and how long a silence counts as "gone quiet". The room uses
+// it to label and time the "End now" control; the socket handler re-checks.
+app.get("/api/rapid/force-ends", async (req, res) => {
+  try {
+    const used = await rapidForceEndsToday(actorId(req)!);
+    res.json({ remaining: Math.max(0, RAPID_FORCE_END_DAILY - used), limit: RAPID_FORCE_END_DAILY, quietMs: RAPID_QUIET_MS, minMessages: RAPID_MIN_MESSAGES });
+  } catch (e) {
+    console.error("[GET /api/rapid/force-ends]", e);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 app.get("/api/rapid/me", async (req, res) => {
   const uid = actorId(req);
   if (!uid) return res.status(401).json({ error: "Sign in required" });
@@ -6247,12 +6429,17 @@ app.get("/api/live-matches", async (_req, res) => {
       try { (JSON.parse(r.teamB) as string[]).forEach(id => ids.add(id)); } catch {}
     }
     const users = ids.size
-      ? await prisma.$queryRawUnsafe<{ id: string; username: string; elo: number }[]>(
-          `SELECT id, username, elo FROM "User" WHERE id = ANY($1::text[])`, [...ids],
+      ? await prisma.$queryRawUnsafe<{ id: string; username: string; elo: number; rapidElo: number }[]>(
+          `SELECT id, username, elo, "rapidElo" FROM "User" WHERE id = ANY($1::text[])`, [...ids],
         ).catch(() => [] as any[])
       : [];
-    const uMap = new Map(users.map(u => [u.id, { username: u.username, elo: Number(u.elo ?? 1200) }]));
-    const who = (id: string) => uMap.get(id) ?? { username: "Player", elo: 1200 };
+    const uMap = new Map(users.map(u => [u.id, { username: u.username, elo: Number(u.elo ?? 1200), rapidElo: Number(u.rapidElo ?? 1200) }]));
+    // Each player's rating on the ladder this match is played on — a Rapid
+    // card used to show the Battle Grounds rating.
+    const who = (id: string, rapid = false) => {
+      const u = uMap.get(id);
+      return { username: u?.username ?? "Player", elo: (rapid ? u?.rapidElo : u?.elo) ?? 1200 };
+    };
     const oppStance = (s: string) => (s === "affirmative" ? "negative" : "affirmative");
     const viewers = (roomName: string) => presence.get(roomName)?.size ?? 0;
 
@@ -6267,8 +6454,8 @@ app.get("/api/live-matches", async (_req, res) => {
         teamSize: 1,
         sideAStance: r.challengerStance,
         sideBStance: r.challengedStance,
-        sideA: [who(r.challengerId)],
-        sideB: [who(r.challengedId)],
+        sideA: [who(r.challengerId, !!r.isRapid)],
+        sideB: [who(r.challengedId, !!r.isRapid)],
         participantIds: [r.challengerId, r.challengedId],
         viewers: viewers(r.roomName),
         startedAt: r.createdAt,
@@ -6284,8 +6471,8 @@ app.get("/api/live-matches", async (_req, res) => {
           teamSize: Number(r.teamSize ?? teamA.length),
           sideAStance: r.sideAStance,
           sideBStance: oppStance(r.sideAStance),
-          sideA: teamA.map(who),
-          sideB: teamB.map(who),
+          sideA: teamA.map((id) => who(id)),
+          sideB: teamB.map((id) => who(id)),
           participantIds: [...teamA, ...teamB],
           viewers: viewers(r.roomName),
           startedAt: r.createdAt,
@@ -7173,7 +7360,10 @@ app.get("/api/coach/:roomName", aiRouteLimiter, async (req, res) => {
     const cacheKey = `coach:${room.id}:${userId}`;
     if (!refresh) { try { const cached = await redis.get(cacheKey); if (cached) return res.json(JSON.parse(cached)); } catch { /* redis down */ } }
 
-    const report = await coachMatch({ prisma, roomId: room.id, userId, topic: (room as any).proposition ?? null });
+    // A match's claim is in matchConfig; Room.proposition is null for every
+    // match, so the coach was reviewing a debate without knowing what it was about.
+    const topic = (room as any).proposition ?? (await matchContext(room.id))?.topic ?? null;
+    const report = await coachMatch({ prisma, roomId: room.id, userId, topic });
     if (!report) return res.status(422).json({ error: "There isn't enough of your side of the debate to coach yet.", code: "too_short" });
 
     try { await redis.set(cacheKey, JSON.stringify(report), { EX: 60 * 60 * 24 * 7 }); } catch { /* redis down */ }
@@ -7911,6 +8101,10 @@ app.post("/api/rooms", createLimiter, async (req, res) => {
   if (!name) return res.status(400).json({ error: "Invalid room name" });
   if (!creatorId) return res.status(401).json({ error: "Authentication required" });
   if (containsSlur(name)) return res.status(400).json({ error: "Room name contains prohibited language." });
+  // These prefixes are how the server tells a match, a bot room, a trending room
+  // or a DM apart. A group room named "comp-q…" would be treated as a Rapid
+  // round everywhere — hidden from browse, AI off, moderation off.
+  if (/^(comp-|arena-|tr-|dm-)/.test(name)) return res.status(400).json({ error: "That room name is reserved." });
   if (isPrivate && !rawPassword) return res.status(400).json({ error: "Private rooms require a password." });
   if (maxMembers !== null && (maxMembers < 2 || maxMembers > 500)) return res.status(400).json({ error: "Max members must be between 2 and 500." });
   if (isFishbowl && (!fishbowlSeats || fishbowlSeats < 2 || fishbowlSeats > 20)) return res.status(400).json({ error: "Fishbowl rooms need 2–20 seats." });
@@ -8141,6 +8335,8 @@ app.post("/api/rooms/:name/sub-debates", async (req, res) => {
   try {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
+    // A match is one debate between two people; it doesn't branch.
+    if (room.name.startsWith("comp-")) return res.status(400).json({ error: "Matches don't have sub-debates." });
     // Branching a sub-debate is a PARTICIPANT action — any debater may do it (the
     // client exposes it on every message), so this is intentionally not owner-only
     // like plain channel management. Public rooms stay open; the only real abuse is
@@ -8176,6 +8372,7 @@ app.post("/api/rooms/:name/channels/:id/sidebar", async (req, res) => {
   try {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
+    if (room.name.startsWith("comp-")) return res.status(400).json({ error: "Matches don't have side chats." });
     // Opening a side chat is a PARTICIPANT action ("all in regular rooms" per the
     // client), so it is not owner-only. Public rooms stay open; only block an
     // outsider creating a channel in a PRIVATE room they were never admitted to.
@@ -9550,6 +9747,13 @@ async function start() {
     await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "tournamentId" TEXT`);
     // A Rapid Fire round is paired from a queue, so it has no Challenge row.
     await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ALTER COLUMN "challengeId" DROP NOT NULL`);
+    // Who ended a Rapid round without the other side's agreement, and why:
+    // 'active' (the opponent was still arguing — counts toward the daily cap)
+    // or 'quiet' (the opponent had stopped replying — doesn't).
+    await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndBy" TEXT`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndReason" TEXT`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndAt" TIMESTAMP`);
+    await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "CompetitiveMatch_forcedEnd_idx" ON "CompetitiveMatch"("forcedEndBy","forcedEndAt")`);
     console.log("[DB] CompetitiveMatch table ready");
   } catch (e) {
     console.error("[DB] CompetitiveMatch table setup failed:", e);
