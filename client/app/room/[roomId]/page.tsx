@@ -141,6 +141,7 @@ export default function RoomPage() {
   const [matchState, setMatchState] = useState<"active" | "judging" | "ended">("active");
   // A Rapid Fire round that ended with nobody far enough ahead to call it.
   const [voidedReason, setVoidedReason] = useState<string | null>(null);
+  const [roomFullMsg, setRoomFullMsg] = useState<string | null>(null);
   // Ending a Rapid round on the bar takes both sides. These track who has
   // offered so far — one press settles nothing.
   const [moveOnMine, setMoveOnMine] = useState(false);
@@ -265,11 +266,11 @@ export default function RoomPage() {
     });
     socket.on("roomDeleted", () => router.push("/lobby"));
     socket.on("kicked", () => router.push("/lobby"));
-    // The room is at its member limit and we aren't a member: say so, then go
-    // back — the server won't let this socket in.
+    // The room is at its member limit and we aren't a member. The server won't
+    // let this socket in; cover the room with a plain notice rather than
+    // showing an open-looking room behind a toast for two seconds.
     socket.on("roomFull", ({ message }: { message?: string }) => {
-      setToast(message ?? "This room is full.");
-      setTimeout(() => router.push("/lobby"), 1800);
+      setRoomFullMsg(message ?? "This room is full.");
     });
     socket.on("inviteSent", ({ targetUsername }: { targetUsername?: string }) => {
       if (targetUsername) setInviteStatus(p => ({ ...p, [targetUsername]: "sent" }));
@@ -1541,6 +1542,23 @@ export default function RoomPage() {
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8V0C5.373 0 0 5.373 0 12h4z" />
           </svg>
           <span className="motion-safe:animate-pulse">Loading…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (roomFullMsg) {
+    return (
+      <div className="flex h-full items-center justify-center bg-gray-50 p-6 dark:bg-gray-950">
+        <div role="alert" className="w-full max-w-sm rounded-2xl border border-gray-200 bg-white p-6 text-center shadow-elevated dark:border-gray-800 dark:bg-gray-900">
+          <h2 className="font-display text-lg font-bold text-gray-900 dark:text-white">{roomFullMsg}</h2>
+          <p className="mt-1.5 text-sm text-gray-600 dark:text-gray-400">
+            It has reached its member limit. You can join once someone leaves, or if the owner raises the limit.
+          </p>
+          <button onClick={() => router.push("/lobby")}
+            className="mt-5 w-full rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow transition-colors hover:bg-orange-600">
+            Back to Common Grounds
+          </button>
         </div>
       </div>
     );
