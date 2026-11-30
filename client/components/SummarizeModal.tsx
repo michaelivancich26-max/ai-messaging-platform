@@ -39,7 +39,7 @@ export default function SummarizeModal({ onConfirm, onClose }: Props) {
   return (
     <>
       <div className="fixed inset-0 z-40 bg-black/50" onClick={onClose} />
-      <div className="fixed left-1/2 top-1/2 z-50 w-80 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white dark:bg-gray-900 p-5 shadow-elevated ring-1 ring-gray-200 dark:ring-gray-800 animate-fadeIn">
+      <div className="fixed left-1/2 top-1/2 z-50 w-80 max-w-[calc(100vw-2rem)] max-h-[90vh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white dark:bg-gray-900 p-5 shadow-elevated ring-1 ring-gray-200 dark:ring-gray-800 animate-fadeIn">
         <h3 className="mb-1 font-display text-base font-bold text-gray-900 dark:text-gray-100">Summarize conversation</h3>
         <p className="mb-4 text-xs text-gray-500 dark:text-gray-400">Choose a time frame to summarize.</p>
 

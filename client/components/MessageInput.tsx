@@ -35,9 +35,18 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stopTypingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isTyping = useRef(false);
+  const lastTypingEmit = useRef(0);
 
   const emitTyping = useCallback(() => {
-    if (!isTyping.current) { isTyping.current = true; onTyping?.(); }
+    // Re-announce every few seconds while typing continues: listeners expire
+    // the indicator on their own (a lost stopTyping would otherwise strand it),
+    // so one announcement at the start of a long reply isn't enough.
+    const now = Date.now();
+    if (!isTyping.current || now - lastTypingEmit.current > 3000) {
+      isTyping.current = true;
+      lastTypingEmit.current = now;
+      onTyping?.();
+    }
     if (stopTypingTimer.current) clearTimeout(stopTypingTimer.current);
     stopTypingTimer.current = setTimeout(() => {
       isTyping.current = false;
@@ -225,7 +234,10 @@ export default function MessageInput({ onSend, onTyping, onStopTyping, disabled,
           value={value}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          placeholder={holdReason ? `${holdReason}…` : placeholder ?? "Message… (Enter to send, @ to mention)"}
+          // The server silently cuts messages at 2,000 characters, so a long
+          // reply lost its ending without warning. Stop at the limit here.
+          maxLength={2000}
+          placeholder={holdReason ? `${holdReason}…` : placeholder ?? (allowMentions ? "Message… (Enter to send, @ to mention)" : "Message… (Enter to send)")}
           rows={1}
           className="flex-1 resize-none rounded-xl bg-gray-100 dark:bg-gray-800 px-4 py-2.5 text-base md:text-sm text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 outline-none ring-1 ring-gray-300 dark:ring-gray-700 focus:ring-2 focus:ring-brand-green"
           style={{ maxHeight: "8rem", overflowY: "auto" }}

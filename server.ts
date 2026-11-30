@@ -173,6 +173,21 @@ async function restUserInRoom(
   return !!u?.isAdmin || !!member;
 }
 
+// May this REST caller read content from the room with this id? DMs: its two
+// participants. Private rooms: members (restUserInRoom). Otherwise open. The
+// same rule /api/channels/:id/messages applies, for the routes that read the
+// same content by another door (a channel's polls and claims, a message's
+// image) and had no check at all.
+async function restMayReadRoomById(userId: string | null, roomDbId: string): Promise<boolean> {
+  const room = await prisma.room.findUnique({
+    where: { id: roomDbId },
+    select: { id: true, creatorId: true, isPrivate: true, isDM: true, participant1Id: true, participant2Id: true },
+  });
+  if (!room) return false;
+  if (room.isDM) return !!userId && (room.participant1Id === userId || room.participant2Id === userId);
+  return !room.isPrivate || await restUserInRoom(userId, room);
+}
+
 // Per-room moderators. These live in their own table (RoomModerator) rather than a
 // RoomMember role, because public rooms — where most debates happen — have no
 // RoomMember row to hang a role off. A moderator wields the room's moderation
@@ -194,9 +209,18 @@ async function isRoomModerator(userId: string, roomDbId: string): Promise<boolea
 // isAdmin to skip re-loading it.
 async function canModerateRoom(
   userId: string,
-  room: { id: string; creatorId?: string | null },
+  room: { id: string; creatorId?: string | null; name?: string },
   isAdmin?: boolean,
 ): Promise<boolean> {
+  // In a match the recorded creator is one of the debaters (or the bracket's
+  // host); being a party to it can't also make you its moderator.
+  if (room.name && isMatchRoomName(room.name)) {
+    if (isAdmin === undefined) {
+      const u = await prisma.user.findUnique({ where: { id: userId }, select: { isAdmin: true } });
+      isAdmin = !!u?.isAdmin;
+    }
+    return isAdmin;
+  }
   if (room.creatorId === userId) return true;
   if (isAdmin === undefined) {
     const u = await prisma.user.findUnique({ where: { id: userId }, select: { isAdmin: true } });
@@ -224,7 +248,7 @@ async function moderationBlocksContent(
   room: { id: string; creatorId?: string | null; isDM?: boolean | null },
   userId: string,
 ): Promise<boolean> {
-  if (room.isDM || roomName.startsWith("comp-") || roomName.startsWith("arena-")) return false;
+  if (room.isDM || isMatchRoomName(roomName) || roomName.startsWith("arena-")) return false;
   if (isMuted(roomName, userId)) return true;
   const cfg = await getRoomModConfig(roomName);   // hydrates from DB on a cold cache
   if (cfg.isLocked && !(await canModerateRoom(userId, room))) return true;
@@ -315,8 +339,32 @@ function mapMessages(messages: any[]) {
   });
 }
 
+// deletedAt and editedAt are raw columns the Prisma model doesn't declare, so a
+// prisma.message.findMany never returns them — mapMessages' `if (m.deletedAt)`
+// could never fire, and every soft-deleted message was served back with its
+// full original text on every history load, socket or REST. Read them directly.
+async function withRawMessageFlags(messages: any[]): Promise<any[]> {
+  if (messages.length === 0) return messages;
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ id: string; deletedAt: Date | null; editedAt: Date | null }[]>(
+      `SELECT id, "deletedAt", "editedAt" FROM "Message" WHERE id = ANY($1::text[])`, messages.map((m) => m.id),
+    );
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return messages.map((m) => ({ ...m, deletedAt: byId.get(m.id)?.deletedAt ?? null, editedAt: byId.get(m.id)?.editedAt ?? null }));
+  } catch {
+    return messages;
+  }
+}
+
+async function isMessageDeleted(messageId: string): Promise<boolean> {
+  const rows = await prisma.$queryRawUnsafe<{ deletedAt: Date | null }[]>(
+    `SELECT "deletedAt" FROM "Message" WHERE id = $1`, messageId,
+  ).catch(() => []);
+  return !!rows[0]?.deletedAt;
+}
+
 async function loadWithReactions(messages: any[]) {
-  const mapped = mapMessages(messages);
+  const mapped = mapMessages(await withRawMessageFlags(messages));
   if (mapped.length === 0) return mapped;
   try {
     const ids = mapped.map((m: any) => m.id);
@@ -608,8 +656,9 @@ async function getFishbowlRole(userId: string, roomId: string): Promise<string> 
   } catch { return "PARTICIPANT"; }
 }
 
-function leavePresence(socketId: string) {
+function leavePresence(socketId: string, exceptRoomId?: string) {
   for (const [roomId, members] of presence.entries()) {
+    if (roomId === exceptRoomId) continue;
     if (members.has(socketId)) {
       const leavingUserId = members.get(socketId)?.userId;
       members.delete(socketId);
@@ -705,6 +754,33 @@ async function userMayAccessRoom(
     return !!u?.isAdmin;
   }
   return true;
+}
+
+// A match room — Rapid, Battle Grounds and team rounds (comp-…) and tournament
+// bracket matches (trn-…). Its rules come from the pairing, not from whoever
+// the room records as creator: for Battle Grounds that's the challenger, for a
+// team match captain A, for a bracket match the tournament host — each a party
+// to it. So no "owner" power (kick, structure, stances, edit, delete, lock) may
+// be exercised in one except by a site admin.
+function isMatchRoomName(name: string): boolean {
+  return name.startsWith("comp-") || name.startsWith("trn-");
+}
+
+// The channel a payload names, if it belongs to the room the payload names —
+// `undefined` when no channel was named, `null` when one was named and it isn't
+// that room's.
+//
+// Room-scoped handlers check permissions (access, moderation, fishbowl role,
+// mute/lock, match participation) against the payload's room, then act on the
+// payload's channel. Nothing tied the two together, so any signed-in user —
+// every one of whom can create a room and moderate it — could pass those checks
+// for a room they own and then post into, poll, structure or take the floor in
+// ANY room's channel. A channel id that isn't a channel at all (a match room's
+// name, say) fell straight through as the "arena" key for turn state.
+async function channelInRoom(channelId: string | null | undefined, roomDbId: string): Promise<any | null | undefined> {
+  if (!channelId) return undefined;
+  const ch = await (prisma as any).channel.findUnique({ where: { id: channelId } }).catch(() => null);
+  return ch && ch.roomId === roomDbId ? ch : null;
 }
 
 // ── Socket rate limiting ─────────────────────────────────────────────────────
@@ -997,6 +1073,23 @@ io.on("connection", (socket) => {
       socket.data.roomDbId = room.id;
       socket.data.roomId = roomId;
 
+      // One room per socket. Nothing ever left the previous one: navigating
+      // between rooms in a tab reuses the socket, so every room you'd visited
+      // kept sending its events to whatever room page you were on — another
+      // room's member list, lock state and typists in this one; a Rapid round
+      // you'd spectated ending as a "You Lost" overlay in the round you were
+      // playing. And you stayed listed as online in all of them. Leave them and
+      // their channels — but not this room's own channels: on a reconnect the
+      // client's joinChannel races this handler and may already have landed.
+      const ownChannels = new Set(
+        ((await (prisma as any).channel.findMany({ where: { roomId: room.id }, select: { id: true } }).catch(() => [])) as { id: string }[])
+          .map((c) => `channel:${c.id}`),
+      );
+      for (const r of [...socket.rooms]) {
+        if (r !== socket.id && r !== roomId && !ownChannels.has(r)) socket.leave(r);
+      }
+      leavePresence(socket.id, roomId);
+
       socket.join(roomId);
 
       // Replay any pending "move on" offer to a (re)joining client. The votes
@@ -1132,7 +1225,7 @@ io.on("connection", (socket) => {
       }
 
       // For DMs and competitive rooms: emit history directly (no channels)
-      if (room.isDM || room.name.startsWith("comp-")) {
+      if (room.isDM || isMatchRoomName(room.name)) {
         const history = await prisma.message.findMany({
           where: { roomId: room.id },
           orderBy: { createdAt: "desc" },
@@ -1162,7 +1255,8 @@ io.on("connection", (socket) => {
       // Reading a channel is reading its parent room. Gate on the same access as
       // joinRoom so an outsider can't pull a private room's channel history — or
       // subscribe to its live messages — without having been admitted to the room.
-      if (!(await userMayAccessRoom(socketUser.id, socket.rooms, channel.room as any))) {
+      if (!(await userMayAccessRoom(socketUser.id, socket.rooms, channel.room as any))
+          || isKickBlocked(channel.room.name, socketUser.id)) {
         socket.emit("error", { message: "You don't have access to this channel." });
         return;
       }
@@ -1243,8 +1337,12 @@ io.on("connection", (socket) => {
   // Join a sidebar channel without leaving the main channel or emitting history
   socket.on("joinSidebar", async ({ channelId }: { channelId: string }) => {
     try {
-      const channel = await (prisma as any).channel.findUnique({ where: { id: channelId } });
+      const channel = await (prisma as any).channel.findUnique({ where: { id: channelId }, include: { room: true } });
       if (!channel?.isSidebar) return;
+      // Same gate as joinChannel: holding a private room's side-chat id (an
+      // ex-member, say) mustn't be enough to subscribe to it.
+      if (!(await userMayAccessRoom(socketUser.id, socket.rooms, channel.room as any))
+          || isKickBlocked(channel.room.name, socketUser.id)) return;
       socket.join(`channel:${channelId}`);
     } catch (err) {
       console.error("joinSidebar error:", err);
@@ -1257,6 +1355,12 @@ io.on("connection", (socket) => {
       if (!room) return;
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       const isAdmin = requestingUser?.isAdmin ?? false;
+      // A Battle Grounds challenger is its room's creator, so this let one
+      // debater kick the other mid-match and argue alone.
+      if (isMatchRoomName(room.name) && !isAdmin) {
+        socket.emit("error", { message: "Nobody can be kicked from a match." });
+        return;
+      }
       const isOwnerAdmin = room.creatorId === socketUser.id || isAdmin;
       if (!isOwnerAdmin && !(await isRoomModerator(socketUser.id, room.id))) {
         socket.emit("error", { message: "Only moderators can kick members." });
@@ -1287,6 +1391,10 @@ io.on("connection", (socket) => {
             if (targetSocket) {
               targetSocket.emit("kicked", { roomId });
               targetSocket.leave(roomId);
+              // And the room's channels. Leaving only the room kept every
+              // `channel:*` subscription, so a kicked user went on receiving
+              // the room's live messages — in a private room, too.
+              for (const r of targetSocket.rooms) if (r.startsWith("channel:")) targetSocket.leave(r);
             }
             members.delete(sid);
           }
@@ -1421,15 +1529,23 @@ io.on("connection", (socket) => {
         // payload, so without this an outsider could inject a message into another
         // pair's DM or into a password room they never entered (the broadcast
         // still reaches the real occupants). Public rooms stay open to everyone.
-        if (!(await userMayAccessRoom(user.id, socket.rooms, room as any))) {
+        if (!(await userMayAccessRoom(user.id, socket.rooms, room as any)) || isKickBlocked(room.name, user.id)) {
           socket.emit("error", { message: "You don't have access to this room." });
+          return;
+        }
+
+        // A bot match is its creator's. Anyone who knew an arena room's name
+        // could post into someone else's — triggering a paid bot reply and a
+        // claim evaluation, and getting free bot debates past the daily cap.
+        if (room.name.startsWith("arena-") && room.creatorId && room.creatorId !== user.id) {
+          socket.emit("error", { message: "This is someone else's match." });
           return;
         }
 
         // A match is between its debaters. Match rooms are public, so the gate
         // above admits anyone — and spectating was read-only only on the client,
         // so opening a round's URL without ?spectate=1 let you post into it.
-        const isCompetitiveRoom = room.name.startsWith("comp-");
+        const isCompetitiveRoom = isMatchRoomName(room.name);
         const match = isCompetitiveRoom ? await matchContext(room.id) : null;
         if (match && match.participants.length && !match.participants.includes(user.id)) {
           socket.emit("error", { message: "Only the debaters can speak in this match." });
@@ -1439,10 +1555,11 @@ io.on("connection", (socket) => {
         // agree to end it the round is 'closing' while its last verdicts come in,
         // and a message slipped into that gap would be judged in time to count
         // against an opponent who has already stopped.
-        // Text only: an image would take a turn and count toward the message
-        // floor without ever being scored.
-        if (match?.isRapid && isImage) {
-          socket.emit("error", { message: "Rapid rounds are text only." });
+        // Text only, in every match: an image is never judged, yet in Rapid it
+        // took a turn and counted toward the floor, and in Battle Grounds and
+        // bracket matches it counted as an exchange.
+        if (isCompetitiveRoom && isImage) {
+          socket.emit("error", { message: match?.isRapid ? "Rapid rounds are text only." : "Matches are text only." });
           return;
         }
         if (match?.isRapid) {
@@ -1461,6 +1578,11 @@ io.on("connection", (socket) => {
         let isChannelOpinionated = false;
         let isSubDebateMsg = false;
         if (channelId) {
+          // Every gate above ran for `room`; the message has to land in it.
+          if (!(await channelInRoom(channelId, room.id))) {
+            socket.emit("error", { message: "That channel isn't part of this room." });
+            return;
+          }
           try {
             const ch = await (prisma as any).channel.findUnique({ where: { id: channelId } });
             isSidebarMsg = !!(ch as any)?.isSidebar && !(ch as any)?.isSpectatorChat;
@@ -1488,7 +1610,10 @@ io.on("connection", (socket) => {
         // channel runs its own debate; side channels are exempt.
         const isOpinionated = isChannelOpinionated || !!(room as any).isOpinionated;
         const arena = channelId ?? roomId;
-        if (!isImage && !isSidebarMsg && !isSpectatorChatMsg) {
+        // Never in a match: its turns (Rapid) or rules (Battle Grounds) are its
+        // own, and a structured state planted on a match's key — persisted for
+        // a day — would otherwise gag both debaters.
+        if (!isImage && !isSidebarMsg && !isSpectatorChatMsg && !isCompetitiveRoom) {
           const turn = await getArenaTurn(roomId, arena, isSubDebateMsg);
           if (turn.mode === "structured") {
             if (!turn.currentSpeakerId) {
@@ -1508,7 +1633,7 @@ io.on("connection", (socket) => {
         // the client leaves ungated. Reads the primed config cache (no await) and
         // reserves the slow-mode slot synchronously, so a burst of sends can't all
         // slip through before the first records its timestamp.
-        const moderatable = !(room as any).isDM && !roomId.startsWith("comp-") && !roomId.startsWith("arena-");
+        const moderatable = !(room as any).isDM && !isMatchRoomName(roomId) && !roomId.startsWith("arena-");
         if (moderatable && !isSidebarMsg && !isSpectatorChatMsg) {
           if (isMuted(roomId, user.id)) {
             socket.emit("muted", { roomId, seconds: muteRemainingSec(roomId, user.id) });
@@ -1568,7 +1693,7 @@ io.on("connection", (socket) => {
         }
 
         // Track full exchanges in competitive rooms to update the proposition bar
-        if (!isImage && !isSidebarMsg && !isSpectatorChatMsg && room.name.startsWith("comp-")) {
+        if (!isImage && !isSidebarMsg && !isSpectatorChatMsg && isMatchRoomName(room.name)) {
           trackExchangeMessage(room.name, user.id).catch(() => {});
         }
 
@@ -1623,22 +1748,35 @@ io.on("connection", (socket) => {
           // No assistant in a match. The poll scanner suggests votes, which
           // mean nothing between two debaters, and an @claude that answers
           // would write either side's argument for them.
-          if (!isOpinionated && !(room as any).isBotRoom && !isCompetitiveRoom) scheduleAI(channelId ?? roomId, aiDeps);
-          if (!isCompetitiveRoom && /@claude\b/i.test(content)) {
+          // Nor in a bot match (the opponent already IS an AI, and in a ranked
+          // one @claude's answer was saved unattributed and credited to the
+          // human by the judge), nor in a DM — where the scanner was reading
+          // private conversations, and DMThread can't render an AI reply.
+          const isBotRoom = !!(room as any).isBotRoom;
+          if (!isOpinionated && !isBotRoom && !isCompetitiveRoom && !room.isDM) scheduleAI(channelId ?? roomId, aiDeps);
+          if (!isCompetitiveRoom && !isBotRoom && !room.isDM && /@claude\b/i.test(content)) {
             respondToMention(content, channelId ?? roomId, aiDeps);
           }
           // Notify @mentioned users (excluding @claude handled above). Not from
           // a match: a debater @-ing anyone at all sent them a notification
           // naming the room by its raw id ("#comp-qab12c-xyz12") that dropped
-          // them into someone else's round.
-          const mentionMatches = isCompetitiveRoom ? null : content.match(/@(\w+)/gi);
+          // them into someone else's round. Nor from a bot room (raw id again).
+          const mentionMatches = isCompetitiveRoom || isBotRoom ? null : content.match(/@(\w+)/gi);
           if (mentionMatches) {
+            // Capped: one 2,000-character message could otherwise notify
+            // hundreds of people, at 30 messages a minute.
             const names = [...new Set(mentionMatches.map((m: string) => m.slice(1).toLowerCase()))]
-              .filter((u: string) => u !== "claude" && u !== socketUser.username.toLowerCase());
+              .filter((u: string) => u !== "claude" && u !== socketUser.username.toLowerCase())
+              .slice(0, 5);
             for (const uname of names) {
               try {
                 const target = await prisma.user.findFirst({ where: { username: { equals: uname, mode: "insensitive" } }, select: { id: true } });
                 if (!target) continue;
+                // Only someone who can see the room. The notification carries
+                // 120 characters of the message: "@carol" in a DM sent Carol a
+                // slice of a private conversation she isn't in.
+                if (room.isDM && target.id !== (room as any).participant1Id && target.id !== (room as any).participant2Id) continue;
+                if (room.isPrivate && !(await restUserInRoom(target.id, room))) continue;
                 const notif = await (prisma as any).notification.create({
                   data: { userId: target.id, type: "mention", roomId: room.id, roomName: room.name, channelId: channelId ?? null, fromUserId: socketUser.id, fromUsername: socketUser.username, content: content.slice(0, 120) },
                 });
@@ -1653,11 +1791,15 @@ io.on("connection", (socket) => {
     }
   );
 
+  // Only into a room this socket joined (joinRoom checked access) — otherwise
+  // anyone could show up "typing…" inside a DM or private room.
   socket.on("typing", ({ roomId }: { roomId: string }) => {
+    if (!socket.rooms.has(roomId)) return;
     socket.to(roomId).emit("userTyping", { userId: socketUser.id, username: socketUser.username });
   });
 
   socket.on("stopTyping", ({ roomId }: { roomId: string }) => {
+    if (!socket.rooms.has(roomId)) return;
     socket.to(roomId).emit("userStopTyping", { userId: socketUser.id });
   });
 
@@ -1673,7 +1815,7 @@ io.on("connection", (socket) => {
       if (!room) { socket.emit("inviteError", { targetUsername, message: "Room not found." }); return; }
       // A match is between the people already in it, and accepting an invite
       // makes you a member — of someone else's round.
-      if (room.name.startsWith("comp-") || room.name.startsWith("arena-")) {
+      if (isMatchRoomName(room.name) || room.name.startsWith("arena-")) {
         socket.emit("inviteError", { targetUsername, message: "You can't invite people into a match." });
         return;
       }
@@ -1703,7 +1845,11 @@ io.on("connection", (socket) => {
   socket.on("respondInvite", async ({ notifId, accepted }: { notifId: string; accepted: boolean }) => {
     try {
       const notif = await (prisma as any).notification.findUnique({ where: { id: notifId } });
-      if (!notif || notif.userId !== socketUser.id) return;
+      // Only an open invite admits you. Any notification of yours carrying a
+      // roomId used to: "accept" a MENTION from a private room and you were made
+      // a member — readable over REST without the password; replay an invite
+      // already used and a kicked user was back in.
+      if (!notif || notif.userId !== socketUser.id || notif.type !== "invite" || notif.resolved) return;
       await (prisma as any).notification.update({ where: { id: notifId }, data: { resolved: true, accepted, read: true } });
       if (accepted && notif.roomId) {
         const room = await prisma.room.findUnique({ where: { id: notif.roomId } });
@@ -1734,7 +1880,7 @@ io.on("connection", (socket) => {
       if (!msg) return;
       const rxRoom = await prisma.room.findUnique({ where: { id: msg.roomId } });
       if (!rxRoom || !(await userMayAccessRoom(socketUser.id, socket.rooms, rxRoom as any))) return;
-      if (rxRoom.name.startsWith("comp-")) {
+      if (isMatchRoomName(rxRoom.name)) {
         const rxMatch = await matchContext(rxRoom.id);
         if (rxMatch?.isRapid || (rxMatch && !rxMatch.participants.includes(socketUser.id))) return;
       }
@@ -1770,17 +1916,28 @@ io.on("connection", (socket) => {
   socket.on("editMessage", async ({ messageId, content, roomName, channelId }: { messageId: string; content: string; roomName: string; channelId?: string | null }) => {
     const trimmed = content?.trim().slice(0, 2000);
     if (!trimmed) return;
+    // The same filter sendMessage applies — otherwise post something harmless,
+    // then edit a slur into it.
+    if (containsSlur(trimmed)) {
+      socket.emit("error", { message: "Message contains prohibited language and was not saved." });
+      return;
+    }
     try {
       const msg = await prisma.message.findUnique({ where: { id: messageId } });
       if (!msg || msg.userId !== socketUser.id) return;
-      if ((msg as any).deletedAt) return;
+      // deletedAt is a raw column Prisma doesn't return, so `msg.deletedAt` was
+      // always undefined and a deleted message could be edited back to life.
+      if (await isMessageDeleted(messageId)) return;
+      // Broadcast where the message lives, not where the payload says.
+      roomName = (await prisma.room.findUnique({ where: { id: msg.roomId }, select: { name: true } }))?.name ?? roomName;
+      channelId = msg.channelId;
       // A muted user (or a non-moderator while the room is locked) can't broadcast
       // fresh content by editing an existing message either.
       const emRoom = await prisma.room.findUnique({ where: { id: msg.roomId }, select: { id: true, name: true, creatorId: true, isDM: true } });
       if (emRoom && await moderationBlocksContent(emRoom.name, emRoom, socketUser.id)) return;
       // In a match, what you said is what was scored. Editing rewrote the words
       // and kept the verdict, so a message could be judged, then changed.
-      if (emRoom?.name.startsWith("comp-")) {
+      if (emRoom && isMatchRoomName(emRoom.name)) {
         socket.emit("error", { message: "Messages in a match can't be edited." });
         return;
       }
@@ -1810,12 +1967,13 @@ io.on("connection", (socket) => {
       }
       // A debater can't take back what they said mid-match; an admin can still
       // remove something abusive.
-      if (delRoom?.name.startsWith("comp-") && !isAdmin) {
+      if (delRoom && isMatchRoomName(delRoom.name) && !isAdmin) {
         socket.emit("error", { message: "Messages in a match can't be deleted." });
         return;
       }
       await prisma.$executeRawUnsafe(`UPDATE "Message" SET "deletedAt" = NOW() WHERE "id" = $1`, messageId);
-      const target = channelId ? `channel:${channelId}` : roomName;
+      // Broadcast where the message lives, not where the payload says.
+      const target = msg.channelId ? `channel:${msg.channelId}` : delRoom?.name ?? roomName;
       io.to(target).emit("messageDeleted", { messageId });
     } catch (err) {
       console.error("[deleteMessage]", err);
@@ -1835,7 +1993,9 @@ io.on("connection", (socket) => {
       }
       // Not mid-Rapid: a private AI digest of the round is an assistant for one
       // side. The client doesn't offer it there; this is for a crafted emit.
-      if (roomId.startsWith("comp-") && (await matchContext(room.id))?.isRapid) { socket.emit("summarizeDone"); return; }
+      // Nor in any match: a private AI digest mid-match is an assistant for one
+      // side, in Battle Grounds, team and tournament matches as much as Rapid.
+      if (isMatchRoomName(roomId)) { socket.emit("summarizeDone"); return; }
       await summarizeConversation({ roomId, redis, io, prisma, since, channelId: channelId ?? null, socketId: socket.id });
     } catch (err) {
       console.error("[summarize]", err);
@@ -1852,12 +2012,17 @@ io.on("connection", (socket) => {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
       if (!room) return;
       // Polls are a group-room feature; a match has nothing to vote on.
-      if (room.name.startsWith("comp-")) return;
+      if (isMatchRoomName(room.name)) return;
       // Don't let an outsider inject polls into a DM or private room they were
       // never admitted to. (Combined with the closePoll owner gate, this also
       // shuts the door on priming the "Should this debate be structured?" poll
       // in a room you have no part in.)
       if (!(await userMayAccessRoom(userId, socket.rooms, room as any))) return;
+      // And into one of this room's channels. A poll stored against another
+      // room's channel showed up in that channel's panel and broadcast there;
+      // closed by its creator as "Should this debate be structured?", it
+      // switched that channel's mode.
+      if (channelId && !(await channelInRoom(channelId, room.id))) return;
       const poll = await (prisma as any).poll.create({
         data: { roomId: room.id, channelId: channelId ?? null, question: question.trim().slice(0, 200), options: options.map((o: string) => o.trim().slice(0, 100)).filter(Boolean).slice(0, 4), createdBy: userId },
         include: { votes: true },
@@ -1961,8 +2126,11 @@ io.on("connection", (socket) => {
       // the text from the payload, so anyone could stake someone else's message
       // — with whatever text they liked — as their own claim.
       const msg = await prisma.message.findUnique({ where: { id: messageId } });
-      if (!msg || msg.roomId !== room.id || msg.userId !== socketUser.id || (msg as any).deletedAt) return;
+      if (!msg || msg.roomId !== room.id || msg.userId !== socketUser.id || (await isMessageDeleted(messageId))) return;
       const text = msg.content;
+      // The claim lives where the message does. The payload's channel was
+      // stored and broadcast to instead, pushing the claim into any channel.
+      channelId = msg.channelId;
       // A muted user, or a non-moderator in a locked room, can't stake a claim —
       // it broadcasts their text and triggers a paid evaluation.
       if (await moderationBlocksContent(roomId, room as any, socketUser.id)) return;
@@ -1974,20 +2142,28 @@ io.on("connection", (socket) => {
         } catch { /* ignore */ }
       }
 
-      // Prevent duplicate claims on the same message
-      const existing = await (prisma as any).claim.findFirst({ where: { messageId } });
-      if (existing) { socket.emit("claimStaked", { claimId: existing.id, messageId, status: existing.status, claimantId: existing.claimantId, challengeCount: 0 }); return; }
-
-      const claim = await (prisma as any).claim.create({
-        data: { messageId, roomId: room.id, channelId: channelId ?? null, claimantId: socketUser.id, text: text.slice(0, 500), status: "PENDING" },
+      // Prevent duplicate claims on the same message — under a lock, since
+      // Claim.messageId isn't unique: a burst of stakes all passed the lookup,
+      // each minting a claim (skewing the per-claimant averages the bar reads)
+      // and each paying for an evaluation.
+      const staked = await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `stake:${messageId}`);
+        const existing = await (tx as any).claim.findFirst({ where: { messageId } });
+        if (existing) return { existing, claim: null };
+        const claim = await (tx as any).claim.create({
+          data: { messageId, roomId: room.id, channelId: channelId ?? null, claimantId: socketUser.id, text: text.slice(0, 500), status: "PENDING" },
+        });
+        return { existing: null, claim };
       });
+      if (staked.existing) { socket.emit("claimStaked", { claimId: staked.existing.id, messageId, status: staked.existing.status, claimantId: staked.existing.claimantId, challengeCount: 0 }); return; }
+      const claim = staked.claim;
 
       const emitTarget = channelId ? `channel:${channelId}` : roomId;
       io.to(emitTarget).emit("claimStaked", { claimId: claim.id, messageId, status: "PENDING", claimantId: socketUser.id, challengeCount: 0 });
 
       // Evaluate asynchronously
       try {
-        const match = room.name.startsWith("comp-") ? await matchContext(room.id) : null;
+        const match = isMatchRoomName(room.name) ? await matchContext(room.id) : null;
         const proposition = (room as any).proposition ?? match?.topic ?? null;
         const context = await priorContext(room.id, msg.channelId, msg.createdAt);
         const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(text, context, proposition);
@@ -2026,13 +2202,17 @@ io.on("connection", (socket) => {
         return;
       }
       const claimRoom = await prisma.room.findUnique({ where: { id: claim.roomId } });
-      if (!claimRoom) return;
+      // The claim's own room, and only if you may be in it: a private room's
+      // claim id was enough to pay for a re-judgement of its verdict.
+      if (!claimRoom || !(await userMayAccessRoom(socketUser.id, socket.rooms, claimRoom as any))) return;
       // In a match only the debaters can contest what's said. A spectator's
       // challenge re-runs the judge on one side's claim — a vote on the outcome.
-      const match = claimRoom.name.startsWith("comp-") ? await matchContext(claimRoom.id) : null;
+      const match = isMatchRoomName(claimRoom.name) ? await matchContext(claimRoom.id) : null;
       if (match && match.participants.length && !match.participants.includes(socketUser.id)) return;
 
-      const emitTarget = channelId ? `channel:${channelId}` : roomId;
+      // Broadcast where the claim lives — the payload's target let the verdict
+      // (and its reasoning, i.e. the claim's content) be sent into any room.
+      const emitTarget = claim.channelId ? `channel:${claim.channelId}` : claimRoom.name;
       // Check-then-insert under a lock on (claim, challenger). Unlocked, two
       // challenges sent together both saw "not yet challenged" and both landed
       // — a double-click was still two re-judgements.
@@ -2103,10 +2283,21 @@ io.on("connection", (socket) => {
 
   socket.on("setPosition", async ({ roomId, position, channelId }: { roomId: string; position: string; channelId?: string }) => {
     if (!position?.trim()) return;
+    // A stance is a short label (FOR / AGAINST / a room's own stances, max 6 of
+    // them) — not up to a megabyte stored and broadcast to the room.
+    if (position.length > 60) return;
     // In a match your side was dealt by the pairing; a self-chosen position tag
     // beside it would contradict it.
-    if (roomId?.startsWith("comp-")) return;
+    if (roomId && isMatchRoomName(roomId)) return;
     try {
+      // Only in a room you're in (joinRoom gated it), and only in one of its
+      // channels: a position set on any channel id took over that channel's
+      // structured debate — arenaPositions then reads only the channel map.
+      if (!roomId || !socket.rooms.has(roomId)) return;
+      if (channelId) {
+        const r = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+        if (!r || !(await channelInRoom(channelId, r.id))) return;
+      }
       if (channelId) {
         if (!channelPositions.has(channelId)) channelPositions.set(channelId, new Map());
         channelPositions.get(channelId)!.set(socketUser.id, { userId: socketUser.id, username: socketUser.username, position });
@@ -2179,6 +2370,11 @@ io.on("connection", (socket) => {
         socket.emit("error", { message: "Only moderators can change debate mode." });
         return;
       }
+      // A match runs on its own rules. Turn-taking switched on in one froze
+      // both debaters at "Claim the floor" (they can't take positions in a
+      // match), and a Battle Grounds challenger is its room's creator.
+      if (isMatchRoomName(room.name) || room.name.startsWith("arena-")) return;
+      if (channelId && !(await channelInRoom(channelId, room.id))) return;
       const arena = channelId ?? roomId;
       // Sub-debates (and side channels) are free chat only — their FOR/AGAINST
       // positions don't match the room's structured stances. Ignore attempts to structure them.
@@ -2209,6 +2405,7 @@ io.on("connection", (socket) => {
         socket.emit("error", { message: "Only moderators can change the default debate mode." });
         return;
       }
+      if (isMatchRoomName(room.name)) return;   // a match's rules aren't the creator's to change
       // Read the room's CURRENT default (hydrating from redis if not in memory) BEFORE
       // changing it. The per-channel loop must compare each channel against its real
       // current mode; if we set the new default first, getArenaTurn would materialize a
@@ -2254,6 +2451,7 @@ io.on("connection", (socket) => {
       if (!room) return;
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (!(await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false))) return;
+      if (isMatchRoomName(room.name)) return;   // a match's sides were dealt by the pairing
       const validStances = stances.map(s => s.trim()).filter(Boolean).slice(0, 6);
       await prisma.$executeRawUnsafe(
         `UPDATE "Room" SET "stances" = $1 WHERE "id" = $2`,
@@ -2266,8 +2464,15 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("claimFloor", ({ roomId, channelId }: { roomId: string; channelId?: string }) => {
+  socket.on("claimFloor", async ({ roomId, channelId }: { roomId: string; channelId?: string }) => {
     try {
+      // You take the floor in a room you're in (joinRoom gated your entry), in
+      // one of ITS channels — not any channel id you can name.
+      if (!socket.rooms.has(roomId)) return;
+      if (channelId) {
+        const r = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+        if (!r || !(await channelInRoom(channelId, r.id))) return;
+      }
       const arena = channelId ?? roomId;
       const turn = debateTurns.get(arena);
       if (!turn || turn.mode !== "structured") return;
@@ -2292,6 +2497,13 @@ io.on("connection", (socket) => {
 
   socket.on("passTurn", async ({ roomId, channelId }: { roomId: string; channelId?: string }) => {
     try {
+      // As claimFloor: a room you're in, and one of its channels. The owner of
+      // an empty room could otherwise skip turns in any channel anywhere.
+      if (!socket.rooms.has(roomId)) return;
+      if (channelId) {
+        const r = await prisma.room.findUnique({ where: { name: roomId }, select: { id: true } });
+        if (!r || !(await channelInRoom(channelId, r.id))) return;
+      }
       const arena = channelId ?? roomId;
       const turn = debateTurns.get(arena);
       if (!turn || turn.mode !== "structured") return;
@@ -2358,7 +2570,7 @@ io.on("connection", (socket) => {
   socket.on("promoteModerator", async ({ roomId, targetUserId }: { roomId: string; targetUserId: string }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       // Appointing moderators is an owner-level power, deliberately NOT granted to
       // moderators themselves — otherwise a mod could stack the room with allies.
@@ -2380,7 +2592,7 @@ io.on("connection", (socket) => {
   socket.on("demoteModerator", async ({ roomId, targetUserId }: { roomId: string; targetUserId: string }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (room.creatorId !== socketUser.id && !requestingUser?.isAdmin) {
         socket.emit("error", { message: "Only the room owner can remove moderators." });
@@ -2395,7 +2607,7 @@ io.on("connection", (socket) => {
   socket.on("setSlowMode", async ({ roomId, seconds }: { roomId: string; seconds: number }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (!(await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false))) {
         socket.emit("error", { message: "Only moderators can set slow mode." });
@@ -2413,7 +2625,7 @@ io.on("connection", (socket) => {
   socket.on("setRoomLock", async ({ roomId, locked }: { roomId: string; locked: boolean }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (!(await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false))) {
         socket.emit("error", { message: "Only moderators can lock the room." });
@@ -2431,7 +2643,7 @@ io.on("connection", (socket) => {
   socket.on("muteUser", async ({ roomId, targetUserId, minutes }: { roomId: string; targetUserId: string; minutes: number }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       const isOwnerAdmin = room.creatorId === socketUser.id || !!requestingUser?.isAdmin;
       if (!isOwnerAdmin && !(await isRoomModerator(socketUser.id, room.id))) {
@@ -2460,7 +2672,7 @@ io.on("connection", (socket) => {
   socket.on("unmuteUser", async ({ roomId, targetUserId }: { roomId: string; targetUserId: string }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
-      if (!room || room.isDM || roomId.startsWith("comp-") || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
+      if (!room || room.isDM || isMatchRoomName(roomId) || roomId.startsWith("arena-")) return;   // moderation is for group debate rooms only
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       if (!(await canModerateRoom(socketUser.id, room, requestingUser?.isAdmin ?? false))) {
         socket.emit("error", { message: "Only moderators can unmute members." });
@@ -2503,7 +2715,7 @@ app.get("/api/lobby", async (req, res) => {
     // the lobby's joined-rooms sidebar. Mirror the /api/rooms/browse filter.
     const rooms = (memberships as any[])
       .map((m: any) => m.room)
-      .filter((r: any) => r && !r.name.startsWith("comp-") && !r.name.startsWith("arena-"));
+      .filter((r: any) => r && !isMatchRoomName(r.name) && !r.name.startsWith("arena-"));
     res.json({ rooms, dms, users });
   } catch {
     res.status(500).json({ error: "Failed to load lobby" });
@@ -2520,6 +2732,7 @@ app.get("/api/rooms/browse", async (req, res) => {
         AND: [
           { NOT: { name: { startsWith: "arena-" } } },
           { NOT: { name: { startsWith: "comp-" } } },
+          { NOT: { name: { startsWith: "trn-" } } },
         ],
       },
       orderBy: { createdAt: "desc" },
@@ -2570,7 +2783,7 @@ app.post("/api/rooms/:name/join", async (req, res) => {
     // reaching one — a link, a back button, a URL without ?spectate=1 — used to
     // be made a member here, which counted the round into their stats and let
     // the room treat them as a player. They watch.
-    if (!existing && room.name.startsWith("comp-")) {
+    if (!existing && isMatchRoomName(room.name)) {
       return res.json({ ok: true, role: "SPECTATOR" });
     }
 
@@ -2642,7 +2855,7 @@ app.get("/api/rooms", async (_req, res) => {
   const rooms = await prisma.room.findMany({
     // Group rooms. Match and bot rooms have their own surfaces, and listing
     // them here handed out every round under its raw id.
-    where: { isDM: false, NOT: [{ name: { startsWith: "comp-" } }, { name: { startsWith: "arena-" } }] },
+    where: { isDM: false, NOT: [{ name: { startsWith: "comp-" } }, { name: { startsWith: "trn-" } }, { name: { startsWith: "arena-" } }] },
     orderBy: { createdAt: "desc" },
     take: 50,
     include: { _count: { select: { messages: true } } },
@@ -2655,6 +2868,10 @@ app.get("/api/messages/:id/image", heavyReadLimiter, async (req, res) => {
   try {
     const msg = await prisma.message.findUnique({ where: { id: req.params.id as string } });
     if (!msg || !msg.content.startsWith('{"type":"image"')) return res.status(404).json({ error: "Not found" });
+    // An image from a DM or private room is that room's content — a message id
+    // (they appear in claims and tapes) was enough to fetch it.
+    if (!(await restMayReadRoomById(actorId(req), msg.roomId))) return res.status(404).json({ error: "Not found" });
+    if (await isMessageDeleted(msg.id)) return res.status(404).json({ error: "Not found" });
     const parsed = JSON.parse(msg.content);
     res.json({ src: parsed.src, filename: parsed.filename });
   } catch {
@@ -2730,6 +2947,24 @@ async function matchContext(roomId: string): Promise<MatchContext | null> {
   } catch {
     return null;
   }
+}
+
+// A stored win condition, reduced to the fields a win condition has.
+//
+// It's spread LAST into a match's matchConfig, after the participants, topic
+// and mode flags — and it was stored straight from the request body. So a
+// challenger could post `{type:"exchanges", limit:10, challengedId:<self>}` (or
+// `teamB: []`) and the room's participant list no longer had the real opponent
+// in it: they were refused at "Only the debaters can speak" while the poster
+// argued unopposed and won the rating. Same for topic, isRapid, tournamentId.
+// Read through this at every spread, so rows already stored are defused too.
+function parseWinCondition(raw: string | null | undefined): { type: string; limit?: number; minutes?: number; threshold?: number } {
+  let wc: any = null;
+  try { wc = JSON.parse(raw ?? ""); } catch { /* fall through to default */ }
+  const num = (v: unknown, lo: number, hi: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : undefined);
+  if (wc?.type === "time") return { type: "time", minutes: num(wc.minutes, 1, 120) ?? 10 };
+  if (wc?.type === "proposition") return { type: "proposition", threshold: num(wc.threshold, 50, 95) ?? 75 };
+  return { type: "exchanges", limit: num(wc?.limit, 1, 100) ?? 10 };
 }
 
 // The three human messages before `before` in the same thread — what the
@@ -3258,10 +3493,13 @@ app.post("/api/challenges/:id/accept", async (req, res) => {
     );
     const challengedElo = acceptorRows[0]?.elo ?? 1200;
 
-    // Mark challenge matched
-    await prisma.$executeRawUnsafe(
-      `UPDATE "Challenge" SET status = 'matched' WHERE id = $1`, challengeId,
+    // Mark challenge matched — conditionally, and only once. The status was
+    // read above and then overwritten unconditionally, so two people accepting
+    // together both got through: two rooms and two matches for one challenge.
+    const took = await prisma.$executeRawUnsafe(
+      `UPDATE "Challenge" SET status = 'matched' WHERE id = $1 AND status = 'open'`, challengeId,
     );
+    if (took !== 1) return res.status(409).json({ error: "Challenge not found or already taken" });
 
     // What the match is ABOUT, carried onto the match itself.
     //
@@ -3284,7 +3522,7 @@ app.post("/api/challenges/:id/accept", async (req, res) => {
     // Create competitive room
     const shortId = Date.now().toString(36).slice(-5);
     const roomName = `comp-${challengeId.slice(-6)}-${shortId}`;
-    const wc = JSON.parse(challenge.winCondition);
+    const wc = parseWinCondition(challenge.winCondition);
     const matchConfig = JSON.stringify({
       isCompetitive: true,
       challengeId,
@@ -3576,8 +3814,12 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
       // shouldn't move the Battle Grounds rating. Column name is derived from a
       // boolean, so it's safe to interpolate.
       const eloCol = match.isRapid ? "rapidElo" : "elo";
-      await prisma.$executeRawUnsafe(`UPDATE "User" SET "${eloCol}" = $1 WHERE id = $2`, challengerEloAfter, match.challengerId);
-      await prisma.$executeRawUnsafe(`UPDATE "User" SET "${eloCol}" = $1 WHERE id = $2`, challengedEloAfter, match.challengedId);
+      // Apply the CHANGE, not the after-value. The after-value is computed from
+      // the rating snapshotted when this match began, so with two matches in
+      // flight the second to finish overwrote the first's result — finish an
+      // older match after losing a newer one and the loss was gone.
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET "${eloCol}" = "${eloCol}" + $1 WHERE id = $2`, challengerEloAfter - aBefore, match.challengerId);
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET "${eloCol}" = "${eloCol}" + $1 WHERE id = $2`, challengedEloAfter - bBefore, match.challengedId);
     } else {
       challengerEloAfter = aBefore;
       challengedEloAfter = bBefore;
@@ -3637,12 +3879,22 @@ app.post("/api/competitive/complete", aiRouteLimiter, async (req, res) => {
 
     const caller = actorId(req)!;
     const partyRows = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT "challengerId", "challengedId" FROM "CompetitiveMatch" WHERE "roomName" = $1 LIMIT 1`, roomName,
+      `SELECT "challengerId", "challengedId", status, "isRapid" FROM "CompetitiveMatch" WHERE "roomName" = $1 LIMIT 1`, roomName,
     );
     if (partyRows.length === 0) return res.status(404).json({ error: "Match not found" });
-    const { challengerId, challengedId } = partyRows[0];
+    const { challengerId, challengedId, status, isRapid } = partyRows[0];
     if (caller !== challengerId && caller !== challengedId) {
       return res.status(403).json({ error: "Only a debater in this match can complete it" });
+    }
+    // A Rapid round ends only by its own rules — both moving on, End now within
+    // its limits, or leaving — each of which settles on the bar or forfeits on
+    // the server. Through here a player could call the AI judge mid-round (or
+    // mid-settle, overriding the bar), or forfeit to an alt with no messages.
+    if (isRapid) return res.status(409).json({ error: "Rapid rounds end by moving on together, End now, or leaving." });
+    // Nor is a voided match (abandoned, too short) a thing to judge later, or
+    // one already being settled.
+    if (status !== "active" && status !== "judging" && status !== "complete") {
+      return res.status(409).json({ error: "This match is over." });
     }
 
     // forcedWinner exists to say "I'm walking, give it to them". So the only
@@ -4872,14 +5124,24 @@ async function startTeamMatchIfReady(challengeId: string): Promise<string | null
     `SELECT * FROM "ChallengeMember" WHERE "challengeId" = $1 AND status = 'accepted' ORDER BY "createdAt" ASC`,
     challengeId,
   );
-  const teamA = members.filter((m) => m.side === "A").map((m) => m.userId);
-  const teamB = members.filter((m) => m.side === "B").map((m) => m.userId);
+  // Exactly `size` a side, in join order — never more if a race let an extra
+  // member in.
+  const teamA = members.filter((m) => m.side === "A").map((m) => m.userId).slice(0, size);
+  const teamB = members.filter((m) => m.side === "B").map((m) => m.userId).slice(0, size);
   if (teamA.length < size || teamB.length < size) return null;
+
+  // Claim the start once. The 'matched' check above was a read, and the match
+  // was only marked matched after it had been built, so two members accepting
+  // at the same moment each built a TeamMatch for the same challenge.
+  const claimed = await prisma.$executeRawUnsafe(
+    `UPDATE "Challenge" SET status = 'matched' WHERE id = $1 AND status <> 'matched'`, challengeId,
+  );
+  if (claimed !== 1) return null;
 
   // Build room
   const shortId = Date.now().toString(36).slice(-5);
   const roomName = `comp-t${challengeId.slice(-5)}-${shortId}`;
-  const wc = (() => { try { return JSON.parse(ch.winCondition); } catch { return { type: "exchanges", limit: 10 }; } })();
+  const wc = parseWinCondition(ch.winCondition);
   const sideAStance = ch.stance as string;
   const matchConfig = JSON.stringify({
     isCompetitive: true,
@@ -4917,7 +5179,6 @@ async function startTeamMatchIfReady(challengeId: string): Promise<string | null
     challengeId, roomName, ch.claim, size, sideAStance,
     JSON.stringify(teamA), JSON.stringify(teamB), JSON.stringify(eloBefore),
   );
-  await prisma.$executeRawUnsafe(`UPDATE "Challenge" SET status = 'matched' WHERE id = $1`, challengeId);
 
   // Open the proposition bar for this match
   try {
@@ -5096,7 +5357,10 @@ app.post("/api/team/challenges/:id/accept", async (req, res) => {
     );
     if (already.length > 0) return res.status(400).json({ error: "You're already in this match" });
 
-    await prisma.$executeRawUnsafe(`UPDATE "Challenge" SET status = 'filling' WHERE id = $1`, challengeId);
+    // Claim the opposing captaincy once. Read-then-write let two people accept
+    // together and both become side B's captain — a 2-v-1 "1-v-1".
+    const took = await prisma.$executeRawUnsafe(`UPDATE "Challenge" SET status = 'filling' WHERE id = $1 AND status = 'open'`, challengeId);
+    if (took !== 1) return res.status(409).json({ error: "Challenge not available" });
     await prisma.$executeRawUnsafe(
       `INSERT INTO "ChallengeMember" ("id","challengeId","userId","side","role","status")
        VALUES (gen_random_uuid()::text,$1,$2,'B','captain','accepted')`,
@@ -5342,8 +5606,9 @@ app.post("/api/team/complete", aiRouteLimiter, async (req, res) => {
       const { newA } = calcElo(eloBefore[uid] ?? 1200, avgA, winningSide === "B");
       eloAfter[uid] = newA;
     }
+    // The change, not the after-value: see completeCompetitiveMatch.
     for (const uid of [...teamA, ...teamB]) {
-      await prisma.$executeRawUnsafe(`UPDATE "User" SET elo = $1 WHERE id = $2`, eloAfter[uid], uid);
+      await prisma.$executeRawUnsafe(`UPDATE "User" SET elo = elo + $1 WHERE id = $2`, eloAfter[uid] - (eloBefore[uid] ?? 1200), uid);
     }
 
     await prisma.$executeRawUnsafe(
@@ -5673,7 +5938,7 @@ async function tournamentRow(id: string): Promise<any | null> {
 // is what makes it unranked), and the proposition bar the room renders.
 async function createTournamentMatch(t: any, round: number, slot: number, aId: string, bId: string): Promise<string> {
   const roomName = `trn-${String(t.id).slice(-6)}-r${round}s${slot}`;
-  const wc = (() => { try { return JSON.parse(t.winCondition); } catch { return { type: "exchanges", limit: 10 }; } })();
+  const wc = parseWinCondition(t.winCondition);
   // The sides were decided when the bracket was drawn, so they're read off the
   // fixture rather than assumed.
   const [fx] = await prisma.$queryRawUnsafe<any[]>(
@@ -5693,8 +5958,10 @@ async function createTournamentMatch(t: any, round: number, slot: number, aId: s
   });
 
   await prisma.$executeRawUnsafe(
-    `INSERT INTO "Room" (id, name, "isPrivate", "creatorId") VALUES ($1, $1, false, $2)
-     ON CONFLICT (id) DO NOTHING`, roomName, t.hostId);
+    // Ownerless, like a Rapid round: the host isn't a party to this match and
+    // owner powers (delete voids it, a password locks a player out) aren't theirs.
+    `INSERT INTO "Room" (id, name, "isPrivate", "creatorId") VALUES ($1, $1, false, NULL)
+     ON CONFLICT (id) DO NOTHING`, roomName);
   await prisma.$executeRawUnsafe(`UPDATE "Room" SET "matchConfig" = $2 WHERE id = $1`, roomName, matchConfig);
   for (const uid of [aId, bId]) {
     await prisma.$executeRawUnsafe(
@@ -6556,15 +6823,6 @@ app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
     };
     if (!roomName) return res.status(400).json({ error: "roomName required" });
 
-    const existing = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`,
-      roomName,
-    );
-    if (existing.length > 0) {
-      const row = existing[0];
-      return res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
-    }
-
     const roomRows = await prisma.$queryRawUnsafe<{ id: string; botId: string | null; matchConfig: string | null; creatorId: string | null }[]>(
       `SELECT id, "botId", "matchConfig", "creatorId" FROM "Room" WHERE name = $1 LIMIT 1`,
       roomName,
@@ -6574,8 +6832,19 @@ app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
     // Gate on ownership so nobody can bank a match (and, when ranked, ELO) onto
     // their own account off a room they never debated in — nor lock a victim's
     // result via the ON CONFLICT DO NOTHING insert below by judging it first.
+    // Checked BEFORE returning a stored result: a visitor used to get the
+    // owner's verdict back, rendered as "You Won!/You Lost" with their score.
     if (roomRows[0].creatorId && roomRows[0].creatorId !== userId) {
       return res.status(403).json({ error: "Only the room's debater can complete this match" });
+    }
+
+    const existing = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`,
+      roomName,
+    );
+    if (existing.length > 0) {
+      const row = existing[0];
+      return res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
     }
     const roomDbId = roomRows[0].id;
     const botId = roomRows[0].botId ?? roomName.replace("arena-", "").split("-")[0];
@@ -6610,12 +6879,19 @@ app.post("/api/arena-judge", aiRouteLimiter, async (req, res) => {
     const effectiveForcedWinner = ranked ? undefined : forcedWinner;
     const result = await judgeMatch(roomDbId, roomName, userId, botId, prisma, forfeit, effectiveForcedWinner);
 
-    await prisma.$executeRawUnsafe(
+    const recorded = await prisma.$executeRawUnsafe(
       `INSERT INTO "ArenaMatch" ("id","roomName","userId","botId","winner","verdict","scoreImpact","ranked","categoryId","propositionId")
        VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT ("roomName") DO NOTHING`,
       roomName, userId, result.botId, result.winner, result.verdict, result.scoreImpact, ranked, mcCategoryId, mcPropositionId,
     );
+    // Only the call whose insert landed settles the match. The lookup above
+    // runs seconds before the judge returns, so parallel calls all passed it —
+    // and each then applied its own ELO change: one win, several rating gains.
+    if (recorded === 0) {
+      const [row] = await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM "ArenaMatch" WHERE "roomName" = $1 LIMIT 1`, roomName);
+      if (row) return res.json({ winner: row.winner, verdict: row.verdict, scoreImpact: Number(row.scoreImpact), botId: row.botId, ranked: !!row.ranked });
+    }
 
     // Training counts toward the daily streak, not just chatting.
     bumpDailyStreak(userId).catch(() => {});
@@ -7342,8 +7618,12 @@ app.get("/api/coach/:roomName", aiRouteLimiter, async (req, res) => {
     // call this mid-match and get an AI reading of the argument so far — what
     // landed, what to sharpen — while the rating is still live. That is an AI
     // assist inside a ranked match, which the product does not sell at any tier.
+    // A team match has no CompetitiveMatch row — its state is on TeamMatch — so
+    // it read as "not live" and coached a team mid-match.
     const [live] = await prisma.$queryRawUnsafe<{ status: string }[]>(
-      `SELECT status FROM "CompetitiveMatch" WHERE "roomName" = $1 LIMIT 1`, roomName);
+      `SELECT status FROM "CompetitiveMatch" WHERE "roomName" = $1
+       UNION ALL SELECT status FROM "TeamMatch" WHERE "roomName" = $1
+       LIMIT 1`, roomName);
     if (live && (live.status === "active" || live.status === "closing")) {
       return res.status(409).json({ error: "Coaching unlocks when the match ends.", code: "in_progress" });
     }
@@ -8103,8 +8383,10 @@ app.post("/api/rooms", createLimiter, async (req, res) => {
   if (containsSlur(name)) return res.status(400).json({ error: "Room name contains prohibited language." });
   // These prefixes are how the server tells a match, a bot room, a trending room
   // or a DM apart. A group room named "comp-q…" would be treated as a Rapid
-  // round everywhere — hidden from browse, AI off, moderation off.
-  if (/^(comp-|arena-|tr-|dm-)/.test(name)) return res.status(400).json({ error: "That room name is reserved." });
+  // round everywhere — hidden from browse, AI off, moderation off. And trn-…
+  // names are a tournament's future bracket rooms (public ids, predictable
+  // slots): squatting one made the bracket's next match fail to create.
+  if (/^(comp-|trn-|arena-|tr-|dm-)/.test(name)) return res.status(400).json({ error: "That room name is reserved." });
   if (isPrivate && !rawPassword) return res.status(400).json({ error: "Private rooms require a password." });
   if (maxMembers !== null && (maxMembers < 2 || maxMembers > 500)) return res.status(400).json({ error: "Max members must be between 2 and 500." });
   if (isFishbowl && (!fishbowlSeats || fishbowlSeats < 2 || fishbowlSeats > 20)) return res.status(400).json({ error: "Fishbowl rooms need 2–20 seats." });
@@ -8278,7 +8560,8 @@ app.post("/api/rooms/:name/sections", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
     const count = await prisma.section.count({ where: { roomId: room.id } });
     const section = await prisma.section.create({ data: { name: sectionName.trim().slice(0, 50), roomId: room.id, order: count } });
     io.to(req.params.name).emit("channelsUpdated");
@@ -8297,7 +8580,12 @@ app.patch("/api/rooms/:name/sections/:id", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // The section has to be THIS room's. Ownership was checked on :name and the
+    // write went to a bare :id — own any room and you could edit anyone's.
+    const owned = await prisma.section.findUnique({ where: { id: req.params.id }, select: { roomId: true } });
+    if (!owned || owned.roomId !== room.id) return res.status(404).json({ error: "Section not found" });
     const section = await prisma.section.update({ where: { id: req.params.id }, data: { name: newName.trim().slice(0, 50) } });
     io.to(req.params.name).emit("channelsUpdated");
     res.json(section);
@@ -8314,8 +8602,11 @@ app.delete("/api/rooms/:name/sections/:id", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
     // Move section's channels to unsectioned
+    const ownedSection = await prisma.section.findUnique({ where: { id: req.params.id }, select: { roomId: true } });
+    if (!ownedSection || ownedSection.roomId !== room.id) return res.status(404).json({ error: "Section not found" });
     await prisma.channel.updateMany({ where: { sectionId: req.params.id }, data: { sectionId: null } });
     await prisma.section.delete({ where: { id: req.params.id } });
     io.to(req.params.name).emit("channelsUpdated");
@@ -8336,7 +8627,10 @@ app.post("/api/rooms/:name/sub-debates", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     // A match is one debate between two people; it doesn't branch.
-    if (room.name.startsWith("comp-")) return res.status(400).json({ error: "Matches don't have sub-debates." });
+    if (isMatchRoomName(room.name)) return res.status(400).json({ error: "Matches don't have sub-debates." });
+    // Nor DMs or bot rooms. DMs aren't isPrivate, so the gate below let anyone
+    // inject channels into any DM (dm-<idA>-<idB>, from public user ids).
+    if (room.isDM || room.name.startsWith("arena-")) return res.status(400).json({ error: "This room doesn't have sub-debates." });
     // Branching a sub-debate is a PARTICIPANT action — any debater may do it (the
     // client exposes it on every message), so this is intentionally not owner-only
     // like plain channel management. Public rooms stay open; the only real abuse is
@@ -8372,7 +8666,10 @@ app.post("/api/rooms/:name/channels/:id/sidebar", async (req, res) => {
   try {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
-    if (room.name.startsWith("comp-")) return res.status(400).json({ error: "Matches don't have side chats." });
+    if (isMatchRoomName(room.name)) return res.status(400).json({ error: "Matches don't have side chats." });
+    if (room.isDM || room.name.startsWith("arena-")) return res.status(400).json({ error: "This room doesn't have side chats." });
+    // The parent channel has to be this room's.
+    if (!(await channelInRoom(req.params.id, room.id))) return res.status(404).json({ error: "Channel not found" });
     // Opening a side chat is a PARTICIPANT action ("all in regular rooms" per the
     // client), so it is not owner-only. Public rooms stay open; only block an
     // outsider creating a channel in a PRIVATE room they were never admitted to.
@@ -8410,7 +8707,8 @@ app.post("/api/rooms/:name/channels", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
     const count = await prisma.channel.count({ where: { roomId: room.id } });
     const channel = await prisma.channel.create({
       data: { name: channelName.trim().toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40), roomId: room.id, sectionId: sectionId ?? null, order: count },
@@ -8431,7 +8729,15 @@ app.patch("/api/rooms/:name/channels/:id", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // The channel — and any section it's moved to — has to be THIS room's.
+    // Ownership was checked on :name and the write went to a bare :id.
+    if (!(await channelInRoom(req.params.id, room.id))) return res.status(404).json({ error: "Channel not found" });
+    if (sectionId) {
+      const sec = await prisma.section.findUnique({ where: { id: sectionId }, select: { roomId: true } });
+      if (!sec || sec.roomId !== room.id) return res.status(400).json({ error: "Section not found" });
+    }
     const data: any = {};
     if (newName) data.name = newName.trim().toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40);
     if (sectionId !== undefined) data.sectionId = sectionId;
@@ -8452,7 +8758,11 @@ app.delete("/api/rooms/:name/channels/:id", async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name: req.params.name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (room.creatorId !== userId && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // A match room's recorded creator is a party to it, not its owner.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !requestingUser?.isAdmin) return res.status(403).json({ error: "Unauthorized" });
+    // Only one of THIS room's channels — the last-channel guard below counted
+    // the caller's room while the delete went to any channel id at all.
+    if (!(await channelInRoom(req.params.id, room.id))) return res.status(404).json({ error: "Channel not found" });
     // Don't allow deleting the last channel
     const count = await prisma.channel.count({ where: { roomId: room.id } });
     if (count <= 1) return res.status(400).json({ error: "Cannot delete the last channel." });
@@ -8474,7 +8784,12 @@ app.post("/api/rooms/:name/auth", passwordLimiter, async (req, res) => {
     const room = await prisma.room.findUnique({ where: { name } });
     if (!room) return res.status(404).json({ error: "Room not found" });
     if (!room.isPrivate || !room.password) {
-      if (userId) await prisma.roomMember.upsert({ where: { userId_roomId: { userId, roomId: room.id } }, update: {}, create: { userId, roomId: room.id } });
+      // Membership isn't handed out here for rooms whose members are fixed —
+      // a match's debaters, a bot room's player, a DM's two people. Any string
+      // as the "password" made you a member of those (DMs aren't isPrivate), and
+      // membership is what restUserInRoom reads as access.
+      const fixed = isMatchRoomName(room.name) || room.name.startsWith("arena-") || room.isDM;
+      if (userId && !fixed) await prisma.roomMember.upsert({ where: { userId_roomId: { userId, roomId: room.id } }, update: {}, create: { userId, roomId: room.id } });
       return res.json({ ok: true });
     }
     // Per-(user,room) brute-force brake, on top of the per-user passwordLimiter.
@@ -8504,12 +8819,15 @@ app.get("/api/rooms/match", async (req, res) => {
         AND: [
           { NOT: { name: { startsWith: "arena-" } } },
           { NOT: { name: { startsWith: "comp-" } } },
+          { NOT: { name: { startsWith: "trn-" } } },
         ],
       },
       take: 1,
       include: { _count: { select: { members: true } } },
     });
-    res.json({ room: rooms[0] ?? null });
+    // Never the password hash (a public room can still carry one from PATCH).
+    const { password: _pw, ...found } = (rooms[0] ?? {}) as any;
+    res.json({ room: rooms[0] ? found : null });
   } catch {
     res.status(500).json({ room: null });
   }
@@ -8523,6 +8841,9 @@ app.get("/api/rooms/:name", async (req, res) => {
       include: { _count: { select: { messages: true } } },
     });
     if (!room) return res.status(404).json({ error: "Room not found" });
+    // A DM's participants and message count, or a private room's details, are
+    // its members' business — DM names are guessable from public user ids.
+    if (!(await restMayReadRoomById(actorId(req), room.id))) return res.status(404).json({ error: "Room not found" });
     const { password: _pw, ...rest } = room as any;
     res.json(rest);
   } catch {
@@ -8551,7 +8872,10 @@ app.patch("/api/rooms/:name", async (req, res) => {
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
     const isAdmin = requestingUser?.isAdmin ?? false;
-    if (room.creatorId !== userId && !isAdmin) return res.status(403).json({ error: "Only the creator can edit this room" });
+    // Not a match room by its "creator", who is a debater in it: a password
+    // locked the opponent out on reconnect, and a proposition changed what
+    // every later claim is scored against.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !isAdmin) return res.status(403).json({ error: "Only the creator can edit this room" });
 
     const data: any = {};
     if (description !== undefined) data.description = description?.trim().slice(0, 200) || null;
@@ -8607,7 +8931,10 @@ app.delete("/api/rooms/:name", async (req, res) => {
     if (!room) return res.status(404).json({ error: "Room not found" });
     const requestingUser = await prisma.user.findUnique({ where: { id: userId } });
     const isAdmin = requestingUser?.isAdmin ?? false;
-    if (room.creatorId !== userId && !isAdmin) return res.status(403).json({ error: "Only the creator can delete this room" });
+    // A Battle Grounds challenger is its room's creator, and deleting the room
+    // voids the match — so a player losing a ranked match could delete it and
+    // never lose the rating. Matches end by their own rules, or by an admin.
+    if ((room.creatorId !== userId || isMatchRoomName(room.name)) && !isAdmin) return res.status(403).json({ error: "Only the creator can delete this room" });
     io.to(name).emit("roomDeleted");
     // If this room backs a competitive/team match, retire the match record too —
     // otherwise its status stays 'active' and it lingers as a ghost in
@@ -8629,6 +8956,9 @@ app.delete("/api/rooms/:name", async (req, res) => {
 // GET /api/channels/:id/polls — active polls for a channel
 app.get("/api/channels/:id/polls", async (req, res) => {
   try {
+    const ch = await (prisma as any).channel.findUnique({ where: { id: req.params.id }, select: { roomId: true } });
+    if (!ch) return res.status(404).json({ error: "Channel not found" });
+    if (!(await restMayReadRoomById(actorId(req), ch.roomId))) return res.status(403).json({ error: "You don't have access to this room." });
     const polls = await (prisma as any).poll.findMany({
       where: { channelId: req.params.id, closedAt: null },
       include: { votes: true },
@@ -8643,6 +8973,10 @@ app.get("/api/channels/:id/polls", async (req, res) => {
 // GET /api/channels/:id/claims — all claims for a channel with credibility scores
 app.get("/api/channels/:id/claims", heavyReadLimiter, async (req, res) => {
   try {
+    // Claim text is message content: same access as the channel's messages.
+    const ch = await (prisma as any).channel.findUnique({ where: { id: req.params.id }, select: { roomId: true } });
+    if (!ch) return res.status(404).json({ error: "Channel not found" });
+    if (!(await restMayReadRoomById(actorId(req), ch.roomId))) return res.status(403).json({ error: "You don't have access to this room." });
     const claims = await (prisma as any).claim.findMany({
       where: { channelId: req.params.id },
       include: { _count: { select: { challenges: true } } },
