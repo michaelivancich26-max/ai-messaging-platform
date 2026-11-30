@@ -21,7 +21,9 @@ export interface MedalStats {
   debateCount: number;
   messageCount: number;
   teamWins: number;
-  competitiveWins: number;
+  competitiveWins: number;     // Battle Grounds (ranked 1v1) wins
+  rapidWins: number;           // Rapid Fire wins
+  battleMatches: number;       // ranked 1v1 matches finished, won or not
   accountAgeDays: number;
 }
 
@@ -55,7 +57,9 @@ interface GroupDef {
 const GROUPS: GroupDef[] = [
   {
     groupId: "elo", group: "Ranked Ladder", icon: "swords", unit: "ELO",
-    metric: (s) => s.elo,
+    // Counts once you've played the ladder. Everyone starts at 1200, so
+    // "Contender — Reach 1200 ELO" was awarded at signup.
+    metric: (s) => (s.battleMatches > 0 ? s.elo : 0),
     tiers: [
       { tier: "bronze",   name: "Contender",   description: "Reach 1200 ELO",  target: 1200 },
       { tier: "silver",   name: "Challenger",  description: "Reach 1400 ELO",  target: 1400 },
@@ -167,9 +171,19 @@ const GROUPS: GroupDef[] = [
     groupId: "duelist", group: "Duelist (1v1)", icon: "sword", unit: "wins",
     metric: (s) => s.competitiveWins,
     tiers: [
-      { tier: "bronze",   name: "First Duel",  description: "Win a 1v1 competitive match", target: 1 },
-      { tier: "silver",   name: "Duelist",     description: "Win 10 competitive matches",  target: 10 },
-      { tier: "gold",     name: "Blademaster", description: "Win 25 competitive matches",  target: 25 },
+      { tier: "bronze",   name: "First Duel",  description: "Win a Battle Grounds match",   target: 1 },
+      { tier: "silver",   name: "Duelist",     description: "Win 10 Battle Grounds matches", target: 10 },
+      { tier: "gold",     name: "Blademaster", description: "Win 25 Battle Grounds matches", target: 25 },
+    ],
+  },
+  {
+    // Rapid wins used to count toward Duelist; they have their own now.
+    groupId: "rapid", group: "Rapid Fire", icon: "zap", unit: "wins",
+    metric: (s) => s.rapidWins,
+    tiers: [
+      { tier: "bronze",   name: "Quick Draw",  description: "Win a Rapid round",    target: 1 },
+      { tier: "silver",   name: "Sharpshooter", description: "Win 10 Rapid rounds", target: 10 },
+      { tier: "gold",     name: "Rapid Ace",   description: "Win 50 Rapid rounds",  target: 50 },
     ],
   },
   {

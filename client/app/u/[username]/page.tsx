@@ -49,6 +49,7 @@ interface MatchItem {
   challengerId: string;
   challengedId: string;
   isRapid?: boolean;
+  isTournament?: boolean;
   drawn?: boolean;
 }
 
@@ -216,12 +217,13 @@ export default function PublicProfilePage() {
                             {/* Rapid and Battle Grounds share this list and settle on
                                 different ladders, so each row says which it was. */}
                             <p className="flex items-center gap-1.5 truncate text-sm text-gray-800 dark:text-gray-200">
-                              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${m.isRapid ? "bg-orange-100 text-orange-700 dark:bg-orange-950/50 dark:text-orange-300" : "bg-violet-100 text-violet-700 dark:bg-violet-950/50 dark:text-violet-300"}`}>{m.isRapid ? "Rapid" : "Battle"}</span>
+                              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${m.isRapid ? "bg-orange-100 text-orange-700 dark:bg-orange-950/50 dark:text-orange-300" : m.isTournament ? "bg-sky-100 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300" : "bg-violet-100 text-violet-700 dark:bg-violet-950/50 dark:text-violet-300"}`}>{m.isRapid ? "Rapid" : m.isTournament ? "Tournament" : "Battle"}</span>
                               <span className="truncate">vs {m.opponentName}</span>
                             </p>
                             <p className="truncate text-[11px] text-gray-500 dark:text-gray-400">{m.topic}</p>
                           </div>
-                          <span className={`shrink-0 text-xs font-semibold tabular-nums ${m.eloDelta >= 0 ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400"}`}>{m.eloDelta >= 0 ? "+" : ""}{m.eloDelta}</span>
+                          {/* A bracket match is unranked: no "+0". */}
+                          {!m.isTournament && <span className={`shrink-0 text-xs font-semibold tabular-nums ${m.eloDelta >= 0 ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400"}`}>{m.eloDelta >= 0 ? "+" : ""}{m.eloDelta}</span>}
                         </button>
                       ))}
                     </div>

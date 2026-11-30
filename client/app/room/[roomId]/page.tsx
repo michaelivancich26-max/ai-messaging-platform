@@ -2154,7 +2154,8 @@ export default function RoomPage() {
                     </div>
                     <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
                     <div className={`rounded-xl px-4 py-2.5 ring-1 ${won ? "bg-emerald-100 dark:bg-emerald-950/40 ring-emerald-900/40" : "bg-red-100 dark:bg-red-950/30 ring-red-900/30"}`}>
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Your ELO Change</p>
+                      {/* Team play has its own ladder; this isn't the 1v1 rating. */}
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Team rating</p>
                       <p className={`text-xl font-bold tabular-nums mt-0.5 ${myEloChange >= 0 ? "text-emerald-700 dark:text-emerald-300" : "text-red-600 dark:text-red-400"}`}>
                         {myEloChange >= 0 ? "+" : ""}{myEloChange} → {myEloAfter}
                       </p>
@@ -2263,12 +2264,20 @@ export default function RoomPage() {
                         : null}
                   </div>
                   <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
+                  {/* Only ranked matches feed the Grounds Score; a practice
+                      match used to show a "+2.0" that never applied. */}
+                  {(matchResult as any).ranked === false ? (
+                    <p className="rounded-xl bg-gray-100 px-4 py-2.5 text-xs text-gray-600 ring-1 ring-gray-200 dark:bg-gray-800/60 dark:text-gray-300 dark:ring-gray-700">
+                      Practice match — it doesn&apos;t change your Grounds Score or rating.
+                    </p>
+                  ) : (
                   <div className={`rounded-xl px-4 py-2.5 ring-1 ${won ? "bg-emerald-100 dark:bg-emerald-950/40 ring-emerald-900/40" : "bg-red-100 dark:bg-red-950/30 ring-red-900/30"}`}>
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Grounds Score Impact</p>
                     <p className={`text-xl font-bold tabular-nums mt-0.5 ${won ? "text-emerald-700 dark:text-emerald-300" : "text-red-600 dark:text-red-400"}`}>
                       {matchResult.scoreImpact > 0 ? "+" : ""}{matchResult.scoreImpact.toFixed(1)}
                     </p>
                   </div>
+                  )}
                   {/* Coaching is most useful on practice matches, and Arena was the
                       one result screen missing it. Note the transcript this reads is
                       pruned once the user is 5 matches past this one (arena-judge),

@@ -14,11 +14,14 @@ export interface LiveMatch {
   roomName: string;
   topic: string;
   isRapid: boolean;
+  /** A tournament bracket match: unranked, so no rating is shown. */
+  isTournament?: boolean;
   teamSize: number;
   sideAStance: "affirmative" | "negative";
   sideBStance: "affirmative" | "negative";
-  sideA: { username: string; elo: number }[];
-  sideB: { username: string; elo: number }[];
+  // The rating on the ladder this match is played on; null when none is at stake.
+  sideA: { username: string; elo: number | null }[];
+  sideB: { username: string; elo: number | null }[];
   participantIds: string[];
   viewers: number;
   startedAt: string;
@@ -57,14 +60,14 @@ function LiveDot() {
   );
 }
 
-function Side({ players, stance }: { players: { username: string; elo: number }[]; stance: "affirmative" | "negative" }) {
+function Side({ players, stance }: { players: { username: string; elo: number | null }[]; stance: "affirmative" | "negative" }) {
   const color = stance === "affirmative" ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400";
   return (
     <div className="min-w-0 flex-1">
       <span className={`text-[10px] font-bold uppercase tracking-wider ${color}`}>{stance === "affirmative" ? "For" : "Against"}</span>
       <div className="mt-0.5 space-y-0.5">
         {players.map((p, i) => (
-          <p key={i} className="truncate text-xs text-gray-800 dark:text-gray-200">{p.username} <span className="inline-flex items-center gap-0.5 text-[11px] text-gray-500 dark:text-gray-400"><Zap className="inline-block h-3 w-3 shrink-0" aria-hidden="true" />{p.elo}</span></p>
+          <p key={i} className="truncate text-xs text-gray-800 dark:text-gray-200">{p.username}{p.elo != null && <> <span className="inline-flex items-center gap-0.5 text-[11px] text-gray-500 dark:text-gray-400"><Zap className="inline-block h-3 w-3 shrink-0" aria-hidden="true" />{p.elo}</span></>}</p>
         ))}
       </div>
     </div>
@@ -83,7 +86,7 @@ function MatchCard({ m, onWatch, compact, myId }: { m: LiveMatch; onWatch: () =>
         <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${m.isRapid
           ? "border-orange-200 bg-orange-50 text-orange-700 dark:border-orange-900/60 dark:bg-orange-950/40 dark:text-orange-300"
           : "border-gray-200 bg-gray-100 text-gray-600 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"}`}>
-          {m.isRapid ? "Rapid" : m.type === "team" ? `${m.teamSize}v${m.teamSize}` : "1v1"}
+          {m.isRapid ? "Rapid" : m.isTournament ? "Tournament" : m.type === "team" ? `${m.teamSize}v${m.teamSize}` : "1v1"}
         </span>
         <span className="ml-auto flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400">
           <svg viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3"><path d="M8 3C4.5 3 1.7 5.1 1 8c.7 2.9 3.5 5 7 5s6.3-2.1 7-5c-.7-2.9-3.5-5-7-5Zm0 8a3 3 0 1 1 0-6 3 3 0 0 1 0 6Zm0-1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" /></svg>

@@ -19,7 +19,8 @@ interface H2H { opponentId: string | null; opponentName: string; played: number;
 interface BotRow { botId: string; name: string | null; played: number; wins: number; losses: number; ranked: number }
 interface Analytics {
   minRateN: number;
-  ratings: { battle: Ladder; rapid: Ladder; arena: Ladder };
+  // team: its own ladder since team results stopped moving the Battle Grounds rating.
+  ratings: { battle: Ladder; rapid: Ladder; arena: Ladder; team?: Ladder };
   rubric: { lifetime: any; weeks: Week[]; weeksWithData: number; ratedTotal: number };
   formats: Format[];
   byCategory: Category[];
@@ -217,6 +218,10 @@ export default function AnalyticsPage() {
             note={data.ratings.arena.startedAt
               ? "Only one ranked match recorded so far — the curve needs two."
               : "We only started recording your Training Grounds rating recently, so this fills in from your next ranked match."} />
+          {/* Only once there's something on it — most players never play team. */}
+          {data.ratings.team && data.ratings.team.points.length > 0 && (
+            <Ladder name="Team" ladder={data.ratings.team} stroke="#10b981" />
+          )}
         </div>
       </section>
 
