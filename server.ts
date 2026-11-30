@@ -19,6 +19,10 @@ import { TOPIC_CATALOG, isCategoryId, categoryLabel } from "./services/topics";
 import { getDeck, beliefCount, recordBelief, seedFromCatalog, type Stance } from "./services/propositions";
 import { transcriptText } from "./services/transcript";
 import { AGREEMENTS_VERSION } from "./services/legal";
+// The lesson and puzzle catalogues, from the client that renders them — plain
+// data modules with no imports, so completions can be checked against them.
+import { findLesson } from "./client/app/learn/content";
+import { getPuzzleById } from "./client/app/learn/puzzles/content";
 import { verifySessionToken, bearerToken, assertAuthConfigured, type Actor } from "./services/auth";
 import bcrypt from "bcryptjs";
 
@@ -3567,10 +3571,16 @@ app.post("/api/challenges/:id/accept", async (req, res) => {
     }
 
     // Fetch challenge
+    // A 1v1 challenge: no team roster, and still on the board. A team challenge
+    // accepted here became a 1v1 match between two team captains, its roster
+    // stranded; and an expired one, hidden from the board, could still be
+    // taken by id.
     const challenges = await prisma.$queryRawUnsafe<any[]>(
       `SELECT c.*, u.username AS "challengerUsername", u.elo AS "challengerElo"
        FROM "Challenge" c JOIN "User" u ON c."userId" = u.id
-       WHERE c.id = $1 AND c.status = 'open'`,
+       WHERE c.id = $1 AND c.status = 'open'
+         AND c."createdAt" > NOW() - INTERVAL '${BG_CHALLENGE_TTL_HOURS} hours'
+         AND NOT EXISTS (SELECT 1 FROM "ChallengeMember" m WHERE m."challengeId" = c.id)`,
       challengeId,
     );
     if (challenges.length === 0) return res.status(404).json({ error: "Challenge not found or already taken" });
@@ -3586,8 +3596,11 @@ app.post("/api/challenges/:id/accept", async (req, res) => {
     // Mark challenge matched — conditionally, and only once. The status was
     // read above and then overwritten unconditionally, so two people accepting
     // together both got through: two rooms and two matches for one challenge.
+    // The same 1v1 test inside the claim itself, so the row taken is the row
+    // that was checked.
     const took = await prisma.$executeRawUnsafe(
-      `UPDATE "Challenge" SET status = 'matched' WHERE id = $1 AND status = 'open'`, challengeId,
+      `UPDATE "Challenge" SET status = 'matched' WHERE id = $1 AND status = 'open'
+         AND NOT EXISTS (SELECT 1 FROM "ChallengeMember" m WHERE m."challengeId" = $1)`, challengeId,
     );
     if (took !== 1) return res.status(409).json({ error: "Challenge not found or already taken" });
 
@@ -5459,8 +5472,14 @@ app.post("/api/team/challenges/:id/accept", async (req, res) => {
       return res.status(403).json({ error: "Finish your Battle Grounds entry requirements first.", reason: "locked", eligibility: elig });
     }
 
+    // A team challenge: one with a side-A roster. Team-accepting a 1v1
+    // challenge set it to 'filling' with nobody on side A — the match could
+    // never start, it left the board, and its poster couldn't cancel it (1v1
+    // cancel needs 'open').
     const chRows = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT * FROM "Challenge" WHERE id = $1 AND status = 'open' LIMIT 1`, challengeId,
+      `SELECT * FROM "Challenge" c WHERE c.id = $1 AND c.status = 'open'
+         AND EXISTS (SELECT 1 FROM "ChallengeMember" m WHERE m."challengeId" = c.id AND m.side = 'A')
+       LIMIT 1`, challengeId,
     );
     if (chRows.length === 0) return res.status(404).json({ error: "Challenge not available" });
     const ch = chRows[0];
@@ -5814,14 +5833,20 @@ app.post("/api/lessons/complete", async (req, res) => {
   const userId = actorId(req)!;
   const { seriesSlug, lessonSlug } = req.body;
   if (!userId || !seriesSlug || !lessonSlug) return res.status(400).json({ error: "userId, seriesSlug, lessonSlug required" });
+  // A lesson that exists. Any string was stored and counted as progress.
+  if (typeof seriesSlug !== "string" || typeof lessonSlug !== "string" || !findLesson(seriesSlug, lessonSlug)) {
+    return res.status(404).json({ error: "No such lesson." });
+  }
   try {
-    await prisma.$executeRawUnsafe(
+    const added = await prisma.$executeRawUnsafe(
       `INSERT INTO "UserLessonProgress" ("userId", "seriesSlug", "lessonSlug")
        VALUES ($1, $2, $3)
        ON CONFLICT ("userId", "seriesSlug", "lessonSlug") DO NOTHING`,
       userId, seriesSlug, lessonSlug
     );
-    bumpDailyStreak(userId).catch(() => {});
+    // Finishing a lesson is a day's practice; re-sending one already finished
+    // isn't. It bumped the streak every time, so one call a day kept it alive.
+    if (added === 1) bumpDailyStreak(userId).catch(() => {});
     res.json({ ok: true });
   } catch (e) {
     console.error("[lessons/complete]", e);
@@ -5851,14 +5876,16 @@ app.post("/api/puzzles/complete", async (req, res) => {
   const userId = actorId(req)!;
   const { puzzleId } = req.body;
   if (!userId || !puzzleId) return res.status(400).json({ error: "userId and puzzleId required" });
+  // A puzzle that exists, and a streak bump only for a first solve — as lessons.
+  if (typeof puzzleId !== "string" || !getPuzzleById(puzzleId)) return res.status(404).json({ error: "No such puzzle." });
   try {
-    await prisma.$executeRawUnsafe(
+    const added = await prisma.$executeRawUnsafe(
       `INSERT INTO "UserPuzzleProgress" ("userId", "puzzleId")
        VALUES ($1, $2)
        ON CONFLICT ("userId", "puzzleId") DO NOTHING`,
       userId, puzzleId
     );
-    bumpDailyStreak(userId).catch(() => {});
+    if (added === 1) bumpDailyStreak(userId).catch(() => {});
     res.json({ ok: true });
   } catch (e) {
     console.error("[puzzles/complete]", e);
@@ -6066,6 +6093,10 @@ const TOURNAMENT_SIZES = [4, 8] as const;
 // round halves. Slots are 0-indexed within a round, and the winners of slots 2k
 // and 2k+1 meet in slot k of the next round.
 const roundsFor = (size: number) => Math.log2(size);
+
+// Joins, leaves and the start all change who is in a bracket; they take this
+// per-tournament lock so each sees the others' result whole.
+const tournamentLockKey = (id: string) => `tournament:${id}`;
 
 async function tournamentRow(id: string): Promise<any | null> {
   const rows = await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM "Tournament" WHERE id = $1 LIMIT 1`, id);
@@ -6347,9 +6378,14 @@ app.post("/api/tournaments/:id/join", async (req, res) => {
     // Checked BEFORE the gate, so a private bracket never leaks its eligibility
     // requirements to someone who couldn't get in anyway.
     if (t.isPrivate && t.hostId !== userId) {
+      // The same per-(user, room) brake as room passwords — bracket passwords
+      // had only the global request limit between them and a guessing loop.
+      const pwKey = `tournament:${t.id}`;
+      if (pwBlocked(userId, pwKey)) return res.status(429).json({ error: "Too many attempts. Wait a minute and try again." });
       const given = String((req.body as any)?.password ?? "");
       const ok = t.password ? await bcrypt.compare(given, t.password) : false;
-      if (!ok) return res.status(403).json({ error: "That password doesn't match.", code: "bad_password" });
+      if (!ok) { pwRecordFail(userId, pwKey); return res.status(403).json({ error: "That password doesn't match.", code: "bad_password" }); }
+      pwClear(userId, pwKey);
     }
 
     if (!t.isPrivate) {
@@ -6359,15 +6395,24 @@ app.post("/api/tournaments/:id/join", async (req, res) => {
       }
     }
 
-    const [{ n }] = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT COUNT(*)::int AS n FROM "TournamentEntrant" WHERE "tournamentId" = $1`, t.id);
-    if (Number(n) >= Number(t.size)) return res.status(409).json({ error: "That bracket is full." });
-
-    const added = await prisma.$executeRawUnsafe(
-      `INSERT INTO "TournamentEntrant" ("tournamentId","userId") VALUES ($1,$2)
-       ON CONFLICT ("tournamentId","userId") DO NOTHING`, t.id, userId);
-    if (added === 0) return res.status(409).json({ error: "You're already in this one." });
-    res.json({ ok: true, entrants: Number(n) + 1, size: Number(t.size) });
+    // Count and insert under the tournament's lock, re-reading its status there.
+    // Count-then-insert let two joiners both take the last seat: size+1
+    // entrants, and a bracket that could never start (start needs exactly size).
+    const out = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, tournamentLockKey(t.id));
+      const [cur] = await tx.$queryRawUnsafe<any[]>(`SELECT status FROM "Tournament" WHERE id = $1`, t.id);
+      if (cur?.status !== "open") return { err: "That tournament has already started." };
+      const [{ n }] = await tx.$queryRawUnsafe<any[]>(
+        `SELECT COUNT(*)::int AS n FROM "TournamentEntrant" WHERE "tournamentId" = $1`, t.id);
+      if (Number(n) >= Number(t.size)) return { err: "That bracket is full." };
+      const added = await tx.$executeRawUnsafe(
+        `INSERT INTO "TournamentEntrant" ("tournamentId","userId") VALUES ($1,$2)
+         ON CONFLICT ("tournamentId","userId") DO NOTHING`, t.id, userId);
+      if (added === 0) return { err: "You're already in this one." };
+      return { entrants: Number(n) + 1 };
+    });
+    if ("err" in out) return res.status(409).json({ error: out.err });
+    res.json({ ok: true, entrants: out.entrants, size: Number(t.size) });
   } catch (e) {
     console.error("[tournament join]", e);
     res.status(500).json({ error: "Couldn't join that tournament." });
@@ -6448,8 +6493,23 @@ app.post("/api/tournaments/:id/leave", async (req, res) => {
     if (!t) return res.status(404).json({ error: "No such tournament." });
     if (t.status !== "open") return res.status(409).json({ error: "It has already started." });
     if (t.hostId === userId) return res.status(400).json({ error: "The host can cancel it, but can't leave it." });
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM "TournamentEntrant" WHERE "tournamentId" = $1 AND "userId" = $2`, t.id, userId);
+    // Under the tournament's lock, so a leave can't land mid-start. And the
+    // seat they were drawn into empties with them: a player who left stayed in
+    // the host's draw, was seated at the start anyway, and the newest entrant
+    // was left out.
+    const left = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, tournamentLockKey(t.id));
+      const [cur] = await tx.$queryRawUnsafe<any[]>(`SELECT status FROM "Tournament" WHERE id = $1`, t.id);
+      if (cur?.status !== "open") return false;
+      await tx.$executeRawUnsafe(
+        `DELETE FROM "TournamentEntrant" WHERE "tournamentId" = $1 AND "userId" = $2`, t.id, userId);
+      await tx.$executeRawUnsafe(
+        `UPDATE "TournamentMatch" SET "playerA" = NULL WHERE "tournamentId" = $1 AND round = 1 AND "playerA" = $2`, t.id, userId);
+      await tx.$executeRawUnsafe(
+        `UPDATE "TournamentMatch" SET "playerB" = NULL WHERE "tournamentId" = $1 AND round = 1 AND "playerB" = $2`, t.id, userId);
+      return true;
+    });
+    if (!left) return res.status(409).json({ error: "It has already started." });
     res.json({ ok: true });
   } catch (e) {
     console.error("[tournament leave]", e);
@@ -6469,44 +6529,53 @@ app.post("/api/tournaments/:id/start", async (req, res) => {
     if (t.hostId !== userId) return res.status(403).json({ error: "Only the host can start it." });
     if (t.status !== "open") return res.status(409).json({ error: "It has already started." });
 
-    const entrants = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT "userId" FROM "TournamentEntrant" WHERE "tournamentId" = $1 ORDER BY "joinedAt" ASC`, t.id);
     const size = Number(t.size);
-    if (entrants.length !== size) {
-      return res.status(409).json({ error: `Needs all ${size} players — ${entrants.length} so far.` });
-    }
 
-    // Claim the start, so a double-click can't build two brackets.
-    const claimed = await prisma.$executeRawUnsafe(
-      `UPDATE "Tournament" SET status='running', "startedAt"=NOW() WHERE id=$1 AND status='open'`, t.id);
-    if (claimed === 0) return res.status(409).json({ error: "It has already started." });
+    // Read the entrants, settle the draw and claim the start under the
+    // tournament's lock, so no join or leave lands in between. The claim comes
+    // LAST: it used to come before the draw was checked, so an incomplete draw
+    // returned an error with the tournament already marked running — stuck,
+    // with no matches, for good.
+    const planned = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, tournamentLockKey(t.id));
+      const entrants = await tx.$queryRawUnsafe<any[]>(
+        `SELECT "userId" FROM "TournamentEntrant" WHERE "tournamentId" = $1 ORDER BY "joinedAt" ASC`, t.id);
+      if (entrants.length !== size) return { err: `Needs all ${size} players — ${entrants.length} so far.` };
+      const entered = new Set<string>(entrants.map((e) => e.userId));
 
-    // The fixtures already exist — they were drawn when the tournament was
-    // created. If the host arranged the opening round, that draw stands. Any
-    // seat still empty is filled from whoever is left, so a host who never
-    // opened the bracket editor still gets a working tournament.
-    const opening = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT slot, "playerA", "playerB" FROM "TournamentMatch"
-       WHERE "tournamentId" = $1 AND round = 1 ORDER BY slot ASC`, t.id);
+      // The fixtures already exist — they were drawn when the tournament was
+      // created. If the host arranged the opening round, that draw stands, for
+      // players still entered. Any other seat is filled from whoever is left,
+      // so a host who never opened the bracket editor still gets a working
+      // tournament.
+      const opening = await tx.$queryRawUnsafe<any[]>(
+        `SELECT slot, "playerA", "playerB" FROM "TournamentMatch"
+         WHERE "tournamentId" = $1 AND round = 1 ORDER BY slot ASC`, t.id);
+      const seat = (id: string | null) => (id && entered.has(id) ? id : null);
+      const placed = new Set<string>();
+      for (const m of opening) { for (const id of [seat(m.playerA), seat(m.playerB)]) if (id) placed.add(id); }
+      const spare = entrants.map((e) => e.userId).filter((id) => !placed.has(id));
+      for (let i = spare.length - 1; i > 0; i--) {            // Fisher-Yates
+        const j = Math.floor(Math.random() * (i + 1));
+        [spare[i], spare[j]] = [spare[j], spare[i]];
+      }
+      let next = 0;
+      const draw: { slot: number; a: string; b: string }[] = [];
+      for (const m of opening) {
+        const a = seat(m.playerA) ?? spare[next++];
+        const b = seat(m.playerB) ?? spare[next++];
+        draw.push({ slot: Number(m.slot), a, b });
+      }
+      if (draw.some((d) => !d.a || !d.b)) return { err: "The draw is incomplete — every seat needs a player." };
 
-    const placed = new Set<string>();
-    for (const m of opening) { if (m.playerA) placed.add(m.playerA); if (m.playerB) placed.add(m.playerB); }
-    const spare = entrants.map(e => e.userId).filter(id => !placed.has(id));
-    for (let i = spare.length - 1; i > 0; i--) {            // Fisher-Yates
-      const j = Math.floor(Math.random() * (i + 1));
-      [spare[i], spare[j]] = [spare[j], spare[i]];
-    }
-
-    let next = 0;
-    const draw: { slot: number; a: string; b: string }[] = [];
-    for (const m of opening) {
-      const a = m.playerA ?? spare[next++];
-      const b = m.playerB ?? spare[next++];
-      draw.push({ slot: Number(m.slot), a, b });
-    }
-    if (draw.some(d => !d.a || !d.b)) {
-      return res.status(409).json({ error: "The draw is incomplete — every seat needs a player." });
-    }
+      // Claim the start, so a double-click can't build two brackets.
+      const claimed = await tx.$executeRawUnsafe(
+        `UPDATE "Tournament" SET status='running', "startedAt"=NOW() WHERE id=$1 AND status='open'`, t.id);
+      if (claimed === 0) return { err: "It has already started." };
+      return { draw };
+    });
+    if ("err" in planned) return res.status(409).json({ error: planned.err });
+    const draw = planned.draw;
 
     let seed = 1;
     for (const d of draw) {
