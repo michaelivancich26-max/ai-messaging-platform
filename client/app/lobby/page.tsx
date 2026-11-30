@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import Sidebar from "@/components/Sidebar";
 import { api } from "@/lib/api";
 import { useFocusTrap } from "@/lib/useFocusTrap";
+import { roomLabel } from "@/lib/roomNames";
 
 const SERVER = process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:3001";
 
@@ -241,7 +242,8 @@ function CreateRoomModal({ userId, onClose, onCreate, initialProposition }: { us
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-semibold text-gray-800 dark:text-gray-200">This debate already exists</p>
                   <p className="mt-0.5 text-[11px] text-gray-600 dark:text-gray-400">
-                    <span className="font-mono text-gray-700 dark:text-gray-300">#{matchedRoom.name}</span>
+                    {/* A trending match is "tr-<slug>"; show the debate, not the id. */}
+                    <span className="text-gray-700 dark:text-gray-300">{roomLabel(matchedRoom.name, { proposition: (matchedRoom as any).proposition })}</span>
                     {" · "}{matchedRoom._count.members} member{matchedRoom._count.members !== 1 ? "s" : ""}
                   </p>
                   <div className="mt-2 flex gap-2">

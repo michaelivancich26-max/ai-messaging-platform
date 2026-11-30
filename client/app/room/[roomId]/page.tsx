@@ -29,6 +29,7 @@ import type { RoomMeta } from "@/components/RoomPanel";
 import { getBotById } from "@/lib/bots";
 import { api } from "@/lib/api";
 import { MessageSquarePlus } from "@/lib/icons";
+import { roomTitle } from "@/lib/roomNames";
 
 // roomName -> a "left this Rapid round" about to be sent. Navigating away from a
 // live round is leaving it, but an unmount isn't always a navigation: StrictMode
@@ -1564,9 +1565,7 @@ export default function RoomPage() {
             <span className="text-xs font-semibold text-gray-700 dark:text-gray-300 truncate">
               {isBotRoom
                 ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? "Bot"}`
-                : isCompetitiveRoom
-                ? "Competitive Match"
-                : `#${roomId}`}
+                : roomTitle(roomId, { proposition: (roomMeta as any)?.proposition })}
             </span>
           </div>
           <div className="flex-1 overflow-hidden">
@@ -1617,11 +1616,12 @@ export default function RoomPage() {
             ? `vs ${getBotById((roomMeta as any)?.botId)?.name ?? "Bot"}`
             : isRapidMatch
             ? "Rapid Fire"
+            // Which kind of match — "Competitive Match" covered three.
             : isCompetitiveRoom
-            ? "Competitive Match"
+            ? roomTitle(roomId)
             : activeChannel
             ? `#${activeChannel.name}`
-            : `#${roomId}`}
+            : roomTitle(roomId, { proposition: (roomMeta as any)?.proposition })}
         </span>
         {/* Fishbowl seat counter */}
         {(roomMeta as any)?.isFishbowl && (roomMeta as any)?.fishbowlSeats && (
