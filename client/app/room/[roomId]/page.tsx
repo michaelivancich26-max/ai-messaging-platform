@@ -762,6 +762,29 @@ export default function RoomPage() {
   };
 
 
+  // A judged match (Arena, Battle Grounds, bracket, team) that the judge
+  // couldn't decide — the model failed and there were no scored claims to fall
+  // back on.
+  // Nothing was recorded; the player retries from a banner. While this is set
+  // the auto-judge triggers below stand down — the clock one would otherwise
+  // re-fire every second.
+  const [judgeError, setJudgeError] = useState<string | null>(null);
+
+  // Arena: the server settled a match this page left open (the abandoned-match
+  // sweep). Show the result rather than a room that still looks live.
+  useEffect(() => {
+    if (!isBotRoom) return;
+    const socket = getSocket();
+    const onSettled = (data: any) => {
+      if (!data?.winner) return;
+      setMatchResult(data);
+      setMatchState("ended");
+      setJudgeError(null);
+    };
+    socket.on("arenaSettled", onSettled);
+    return () => { socket.off("arenaSettled", onSettled); };
+  }, [isBotRoom]);
+
   // Arena: load existing match result on mount (handles page reload after match ends)
   useEffect(() => {
     if (!isBotRoom || !userId) return;
@@ -835,14 +858,14 @@ export default function RoomPage() {
 
   // Arena: exchanges — auto-trigger when limit reached
   useEffect(() => {
-    if (!(isBotRoom || isCompetitiveRoom) || matchState !== "active" || winCondition.type !== "exchanges") return;
+    if (!(isBotRoom || isCompetitiveRoom) || matchState !== "active" || winCondition.type !== "exchanges" || judgeError) return;
     if (exchangesLimitReached(winCondition.limit)) triggerJudge(false);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages.length, matchExchangeCount, matchState, isBotRoom, isCompetitiveRoom, winCondition.type, (winCondition as any).limit]);
+  }, [messages.length, matchExchangeCount, matchState, isBotRoom, isCompetitiveRoom, winCondition.type, (winCondition as any).limit, judgeError]);
 
   // Arena: time — countdown and auto-trigger when expired
   useEffect(() => {
-    if (!(isBotRoom || isCompetitiveRoom) || matchState !== "active" || winCondition.type !== "time" || !roomMeta) return;
+    if (!(isBotRoom || isCompetitiveRoom) || matchState !== "active" || winCondition.type !== "time" || !roomMeta || judgeError) return;
     const startMs = new Date((roomMeta as any).createdAt ?? Date.now()).getTime();
     const durationMs = (winCondition as { type: "time"; minutes: number }).minutes * 60 * 1000;
     const endMs = startMs + durationMs;
@@ -855,13 +878,13 @@ export default function RoomPage() {
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isBotRoom, matchState, winCondition.type, (winCondition as any).minutes, (roomMeta as any)?.createdAt]);
+  }, [isBotRoom, matchState, winCondition.type, (winCondition as any).minutes, (roomMeta as any)?.createdAt, judgeError]);
 
   // Arena (bot rooms): proposition — score after each message, trigger when threshold crossed.
   // Competitive rooms have no bot, so /api/arena-score returns a constant 50 for them; they
   // drive their proposition threshold off the sharpened proposition bar instead (effect below).
   useEffect(() => {
-    if (!isBotRoom || matchState !== "active" || winCondition.type !== "proposition") return;
+    if (!isBotRoom || matchState !== "active" || winCondition.type !== "proposition" || judgeError) return;
     if (messages.length <= lastScoredLenRef.current || messages.length < 2) return;
     lastScoredLenRef.current = messages.length;
     const threshold = (winCondition as { type: "proposition"; threshold: number }).threshold;
@@ -1067,9 +1090,14 @@ export default function RoomPage() {
         });
         if (res.ok) {
           const data = await res.json();
+          setJudgeError(null);
           setMatchResult({ ...data, isCompetitive: true, isTeam: true });
           setMatchState("ended");
-        } else { setMatchState("active"); }
+        } else {
+          const body = await res.json().catch(() => ({}));
+          setJudgeError(body?.error ?? "The match couldn't be judged — try again in a moment.");
+          setMatchState("active");
+        }
       } else if (isCompetitiveRoom) {
         const res = await api(`${SERVER}/api/competitive/complete`, {
           method: "POST",
@@ -1078,9 +1106,14 @@ export default function RoomPage() {
         });
         if (res.ok) {
           const data = await res.json();
+          setJudgeError(null);
           setMatchResult({ ...data, isCompetitive: true });
           setMatchState("ended");
-        } else { setMatchState("active"); }
+        } else {
+          const body = await res.json().catch(() => ({}));
+          setJudgeError(body?.error ?? "The match couldn't be judged — try again in a moment.");
+          setMatchState("active");
+        }
       } else {
         const res = await api(`${SERVER}/api/arena-judge`, {
           method: "POST",
@@ -1089,9 +1122,16 @@ export default function RoomPage() {
         });
         if (res.ok) {
           const data = await res.json();
+          setJudgeError(null);
           setMatchResult(data);
           setMatchState("ended");
-        } else { setMatchState("active"); }
+        } else {
+          // Nothing was recorded. Say so, instead of silently reopening a
+          // match the player thought was over.
+          const body = await res.json().catch(() => ({}));
+          setJudgeError(body?.error ?? "The judge couldn't reach a decision — try again in a moment.");
+          setMatchState("active");
+        }
       }
     } catch {
       setMatchState("active");
@@ -1988,6 +2028,15 @@ export default function RoomPage() {
             </div>
             <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 shrink-0 w-8">You</span>
           </div>
+        </div>
+      )}
+      {(isBotRoom || (isCompetitiveRoom && !isRapidMatch)) && !isSpectator && judgeError && matchState === "active" && (
+        <div role="alert" className="shrink-0 flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-amber-200 dark:border-amber-900/40 bg-amber-50 dark:bg-amber-950/20 px-4 py-2">
+          <span className="text-xs text-amber-800 dark:text-amber-200">{judgeError} Nothing was recorded.</span>
+          <button onClick={() => { setJudgeError(null); triggerJudge(false); }}
+            className="ml-auto shrink-0 rounded-full bg-orange-700 px-3 py-1 text-[11px] font-semibold text-white shadow-glow transition-colors hover:bg-orange-600">
+            Judge it again
+          </button>
         </div>
       )}
       {isSpectator && (

@@ -482,6 +482,35 @@ export const BOT_TIER: Record<string, number> = Object.fromEntries(
 const TIER_BONUS: Record<number, number> = { 1: 0.5, 2: 1.0, 3: 2.0, 4: 3.5, 5: 5.0 };
 const LOSS_PENALTY = 0.3;
 
+// Nothing could decide the match: no scored claims to compare, no forced
+// result, and the judge model failed. Recording a result anyway meant a judge
+// outage was a loss for the player (the default was "bot"), on their record and
+// — when ranked — on their rating. The caller records nothing and lets them
+// (or the abandoned-match sweep) try again.
+// The first balanced {...} in a model reply, skipping braces inside strings.
+export function firstJsonObject(raw: string): string | null {
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return raw.slice(start, i + 1);
+  }
+  return null;
+}
+
+export class JudgeUnavailableError extends Error {
+  constructor() { super("The judge couldn't reach a decision."); this.name = "JudgeUnavailableError"; }
+}
+
 export async function judgeMatch(
   roomDbId: string,
   _roomName: string,
@@ -507,17 +536,27 @@ export async function judgeMatch(
     take: 40,
   });
 
+  // No argument from the human, no win. An empty room used to go to the judge
+  // model on a transcript of nothing (or straight to a client-asserted winner),
+  // so a match could be "won" without saying a word.
+  const humanSpoke = msgs.some((m) => m.senderType === "HUMAN" && !!m.userId && m.userId !== botUser?.id);
+  if (!humanSpoke) {
+    return { winner: "bot", verdict: "You didn't make an argument.", scoreImpact: -LOSS_PENALTY, botId };
+  }
+
   const transcript = msgs
     .map((m) => `${m.userId === botUser?.id ? config.name : "Human"}: ${transcriptText(m.content)}`)
     .join("\n");
 
   const judgePrompt =
     `You are an impartial debate judge. Read the transcript and decide who argued better — ` +
-    `based on logic, evidence quality, and persuasion. Return ONLY valid JSON, no other text: ` +
+    `based on logic, evidence quality, and persuasion. There are no ties: "winner" must be exactly "human" or "bot". ` +
+    `Return ONLY valid JSON, no other text: ` +
     `{"winner":"human" or "bot","verdict":"one concise sentence explaining the decision"}\n\nTranscript:\n${transcript}`;
 
   let winner: "human" | "bot" = forcedWinner ?? "bot";
   let verdict = "The debate was inconclusive.";
+  let modelDecided = false;
 
   // Rubric: average claim score per side. This is a no-LLM DB read, and for a
   // real (non-forced) finish it DECIDES the winner — the judge model is only ever
@@ -556,15 +595,25 @@ export async function judgeMatch(
         messages: [{ role: "user", content: judgePrompt }],
       });
       const raw = response.content[0].type === "text" ? response.content[0].text.trim() : "";
-      const jsonStart = raw.indexOf("{");
-      const parsed = JSON.parse(jsonStart >= 0 ? raw.slice(jsonStart) : raw);
+      // Just the first JSON object. The model often adds a line of commentary
+      // after it, and parsing from "{" to the end of the text threw on every
+      // such reply — which, with nothing scored, used to mean a default loss.
+      const parsed = JSON.parse(firstJsonObject(raw) ?? raw);
       if (typeof parsed.verdict === "string" && parsed.verdict) verdict = parsed.verdict;
       // Rubric decides the winner; fall back to the model's call only when no
       // claims were scored (nothing for the rubric to compare).
-      if (!rubricLine && (parsed.winner === "human" || parsed.winner === "bot")) winner = parsed.winner;
+      if (!rubricLine) {
+        const w = String(parsed.winner ?? "").trim().toLowerCase();
+        if (w === "human" || w === "bot") { winner = w; modelDecided = true; }
+        // A tie despite the prompt: goes to the human, the same tiebreak the
+        // rubric uses (humanAvg >= botAvg). A reply is not an outage.
+        else if (/\b(tie|draw|even|neither|both)\b/.test(w)) { winner = "human"; modelDecided = true; }
+        else console.warn("[Judge] reply named no winner:", raw.slice(0, 200));
+      }
     } catch (e) {
       console.error("[Judge] Haiku error:", e);
     }
+    if (!rubricLine && !modelDecided) throw new JudgeUnavailableError();
     if (rubricLine) verdict = verdict === "The debate was inconclusive." ? rubricLine : `${rubricLine} ${verdict}`;
   }
 
