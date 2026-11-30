@@ -169,6 +169,9 @@ async function liveChecks() {
   const upd = await moved;
   check("the bar moved before the opponent replied (no full-exchange wait)", !!upd, upd ? `A at ${Math.round(upd.priceA * 100)}%` : "no update in 30s");
   check("  …toward the side that made the argument", !!upd && upd.priceA > 0.5);
+  // With Rapid's old prior one strong opener read ~93% before the other side
+  // had spoken. It should lead, not rout.
+  check("  …without one opening message routing the bar", !!upd && upd.priceA < 0.85, upd ? `${Math.round(upd.priceA * 100)}%` : "");
   check("  …without writing a Tape point mid-exchange", (await tapePoints(R1)) === 0, `${await tapePoints(R1)} point(s)`);
   const aliceMsg = await lastMessageId(R1, ALICE);
   const aliceClaim = (await prisma.$queryRawUnsafe<{ id: string; score: number | null; relevance: number }[]>(

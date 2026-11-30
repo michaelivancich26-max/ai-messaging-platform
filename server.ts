@@ -2619,6 +2619,15 @@ const PRICE_MIN = 0.02, PRICE_MAX = 0.98;
 // bar centred before anyone has a scored claim and stops a single early verdict
 // from slamming it to an extreme; real claim scores swamp it as the debate builds.
 const PROP_PRIOR = 50;
+// Rapid's is heavier. At 50, one strong opening message (~93) put the bar at 93%
+// before the other side had said a word — because the prior is added to each
+// side's AVERAGE, which doesn't grow, it's no match for a single high score once
+// sharpened. 150 reads that opening at 77%. The cost is a flatter bar all round:
+// a round needs about an 8-point gap in average quality to clear the ±2% void
+// band, up from 4.5. Rapid only, deliberately: Battle Grounds "win at X%"
+// matches cross a threshold on this same bar, and at 150 even a 90-vs-50 rout
+// reads 61% — anything set to win at 65% or more would become unwinnable.
+const RAPID_PROP_PRIOR = 150;
 
 // roomName -> which sides have spoken since the last bar update
 const exchangeTracker = new Map<string, { a: boolean; b: boolean }>();
@@ -2708,7 +2717,13 @@ async function recomputePropositionBar(roomName: string, { record = true }: { re
     );
     const scoreOf: Record<string, number> = {};
     for (const r of scoreRows) scoreOf[r.claimantId] = Number(r.total);
-    const strength = (ids: string[]) => PROP_PRIOR + ids.reduce((t, id) => t + (scoreOf[id] ?? 0), 0);
+    // Read from the match row, not the room name: Battle Grounds names are
+    // comp-<last 6 of the challenge id>-…, which can start with "q" too.
+    const rapidRows = await prisma.$queryRawUnsafe<{ isRapid: boolean | null }[]>(
+      `SELECT "isRapid" FROM "CompetitiveMatch" WHERE "roomName"=$1 LIMIT 1`, roomName,
+    );
+    const prior = rapidRows[0]?.isRapid ? RAPID_PROP_PRIOR : PROP_PRIOR;
+    const strength = (ids: string[]) => prior + ids.reduce((t, id) => t + (scoreOf[id] ?? 0), 0);
     const pa = strength(sideA), pb = strength(sideB);
     const raw = pa / (pa + pb);   // both sides carry the prior, so this is always defined
     const priceA = sharpenProb(raw);
