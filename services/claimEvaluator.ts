@@ -32,7 +32,19 @@ export const SCORE_WEIGHTS = {
   impact:     5,
 };
 
+// A refuted claim scores nothing. It used to keep up to 65 of its 100 points
+// from relevance, evidence, logic and impact — and the proposition bar is each
+// side's AVERAGE claim score, with a side that has nothing scored counting as
+// 0. So a refuted claim could raise its author's average and swing the bar
+// toward the player who'd just been refuted: a red REFUTED stamp beside a green
+// "+21 swing". Any cap above 0 still does that to a side's first scored claim
+// (Rapid's opening move), so 0 is the only cap that guarantees a refutation
+// never helps its author. The four dimensions are still kept and shown; only
+// the composite that the bar, the judge and the stats read is zeroed.
+export const REFUTED_SCORE_CAP = 0;
+
 export function computeClaimScore(verdict: ClaimVerdict, relevanceRaw: number, evidence: number, logic: number, impact: number): number {
+  if (verdict === "REFUTED") return REFUTED_SCORE_CAP;
   const accuracyPts = verdict === "SUPPORTED" ? 10 : verdict === "CONTESTED" ? 5 : 0;
   const raw =
     accuracyPts  * SCORE_WEIGHTS.accuracy  +

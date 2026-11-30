@@ -130,9 +130,12 @@ export default function ScoreBreakdownPanel({ open, onClose, roomName, positions
               <div>score = (accuracy×35 + relevance×25 + evidence×20</div>
               <div className="pl-9">+ logic×15 + impact×5) ÷ 10</div>
             </div>
+            <p className="text-xs text-gray-600 dark:text-gray-400">
+              A <span className="font-semibold text-rose-700 dark:text-rose-400">refuted</span> claim scores 0, however relevant or well-argued — so being refuted can never move the bar in your favour.
+            </p>
             <div className="space-y-2 text-xs text-gray-600 dark:text-gray-400">
               {[
-                { label: "Accuracy",  weight: 35, desc: "SUPPORTED = 10 pts · CONTESTED = 5 pts · REFUTED = 0 pts",  color: "bg-emerald-500" },
+                { label: "Accuracy",  weight: 35, desc: "SUPPORTED = 10 pts · CONTESTED = 5 pts · REFUTED zeroes the whole score",  color: "bg-emerald-500" },
                 { label: "Relevance", weight: 25, desc: "How directly this addresses the proposition",                color: "bg-indigo-500"  },
                 { label: "Evidence",  weight: 20, desc: "Backed by data, studies, or expert consensus",              color: "bg-violet-500"  },
                 { label: "Logic",     weight: 15, desc: "Reasoning free of fallacies and logically valid",           color: "bg-sky-500"     },
