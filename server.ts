@@ -3790,7 +3790,71 @@ async function recordJudgeShadow(roomName: string, live: string | null, r: Rubri
   ).catch(() => { /* measurement must never fail a match */ });
 }
 
-async function completeCompetitiveMatch(roomName: string, forcedWinner?: string, forcedVerdict?: string): Promise<any | null> {
+// ─── Named moments ───────────────────────────────────────────────────────────
+// What made a round worth retelling, worked out once when it's decided and
+// kept on the match: the result card and the tape headline them. Only for a
+// round decided on its merits — settled on the bar or by the judge; a walkout
+// isn't a comeback.
+//   comeback  — the winner was at 30% or less on the bar at some point
+//   clutch    — the lead changed hands on the last exchange
+//   upset     — the winner was rated 100+ below the loser going in
+//   flawless  — every one of the winner's claims (3 or more) was supported
+//   landslide — the winner finished at 75% or more, without needing a comeback
+export interface MatchMoment { key: "comeback" | "clutch" | "upset" | "flawless" | "landslide"; title: string; detail: string }
+const COMEBACK_AT = 0.30, LANDSLIDE_AT = 0.75, UPSET_GAP = 100, FLAWLESS_MIN = 3;
+
+async function computeMatchMoments(
+  roomName: string, roomDbId: string, winnerId: string,
+  ratings: { winnerBefore: number; loserBefore: number },
+): Promise<MatchMoment[]> {
+  const out: MatchMoment[] = [];
+  try {
+    const [prop] = await prisma.$queryRawUnsafe<{ sideA: string; priceA: number }[]>(
+      `SELECT "sideA", "priceA" FROM "MatchProposition" WHERE "roomName" = $1 LIMIT 1`, roomName);
+    if (prop) {
+      const winnerIsA = (JSON.parse(prop.sideA) as string[]).includes(winnerId);
+      const share = (pA: number) => (winnerIsA ? pA : 1 - pA);
+      // The Tape (one point per exchange), then where the bar finished.
+      const tape = await prisma.$queryRawUnsafe<{ priceA: number }[]>(
+        `SELECT "priceA" FROM "MatchPropositionPoint" WHERE "roomName" = $1 ORDER BY exchange ASC, id ASC`, roomName);
+      const series = [...tape.map((t) => share(Number(t.priceA))), share(Number(prop.priceA))];
+      const low = Math.min(...series);
+      const final = series[series.length - 1];
+      if (low <= COMEBACK_AT && final > 0.5) {
+        out.push({ key: "comeback", title: `Comeback from ${Math.round(low * 100)}%`, detail: "Was losing badly on the bar, and won." });
+      }
+      // Clutch: behind on the last recorded exchange before the end, ahead at it.
+      const points = tape.map((t) => share(Number(t.priceA)));
+      if (points.length >= 2 && points[points.length - 2] < 0.5 && points[points.length - 1] > 0.5) {
+        out.push({ key: "clutch", title: "Clutch", detail: "Took the lead on the final exchange." });
+      }
+      if (final >= LANDSLIDE_AT && !out.some((m) => m.key === "comeback")) {
+        out.push({ key: "landslide", title: `Landslide · ${Math.round(final * 100)}%`, detail: "Finished far ahead on the bar." });
+      }
+    }
+    const gap = ratings.loserBefore - ratings.winnerBefore;
+    if (gap >= UPSET_GAP) {
+      out.push({ key: "upset", title: "Upset", detail: `Beat a player rated ${gap} higher.` });
+    }
+    const [c] = await prisma.$queryRawUnsafe<{ n: number; held: number }[]>(
+      `SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE status = 'SUPPORTED')::int AS held
+         FROM "Claim" WHERE "roomId" = $1 AND "claimantId" = $2 AND status <> 'PENDING'`, roomDbId, winnerId);
+    if (c && c.n >= FLAWLESS_MIN && c.held === c.n) {
+      out.push({ key: "flawless", title: "Flawless", detail: `All ${c.n} claims held up.` });
+    }
+  } catch (e) { console.error("[moments]", e); }   // a missing headline must never fail a settle
+  const order: MatchMoment["key"][] = ["comeback", "clutch", "upset", "flawless", "landslide"];
+  return out.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
+}
+
+const parseMoments = (raw: unknown): MatchMoment[] => {
+  try { const v = typeof raw === "string" ? JSON.parse(raw) : raw; return Array.isArray(v) ? v : []; } catch { return []; }
+};
+
+// opts.moments: whether this result was decided on the merits. Defaults to
+// "the judge decided" (no forced winner); the bar settle passes true, and a
+// forfeit leaves it off.
+async function completeCompetitiveMatch(roomName: string, forcedWinner?: string, forcedVerdict?: string, opts: { moments?: boolean } = {}): Promise<any | null> {
   {
     // Idempotent: return existing result
     const existing = await prisma.$queryRawUnsafe<any[]>(
@@ -3804,6 +3868,7 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
         challengedEloChange: (m.challengedEloAfter ?? m.challengedEloBefore) - m.challengedEloBefore,
         challengerEloAfter: m.challengerEloAfter, challengedEloAfter: m.challengedEloAfter,
         challengerId: m.challengerId, challengedId: m.challengedId,
+        moments: parseMoments(m.moments),
       };
     }
 
@@ -3990,15 +4055,24 @@ async function completeCompetitiveMatch(roomName: string, forcedWinner?: string,
       challengedEloAfter = bBefore;
     }
 
+    const decidedOnMerits = opts.moments ?? !forcedWinner;
+    const moments = decidedOnMerits && winnerId
+      ? await computeMatchMoments(roomName, roomRows.id, winnerId, {
+          winnerBefore: challengerWon ? aBefore : bBefore,
+          loserBefore: challengerWon ? bBefore : aBefore,
+        })
+      : [];
+
     // Mark match complete
     await prisma.$executeRawUnsafe(
       `UPDATE "CompetitiveMatch" SET status='complete', "winnerId"=$1, verdict=$2,
-       "challengerEloAfter"=$3, "challengedEloAfter"=$4, "completedAt"=NOW()
+       "challengerEloAfter"=$3, "challengedEloAfter"=$4, "completedAt"=NOW(), moments=$6
        WHERE "roomName"=$5`,
-      winnerId, verdict, challengerEloAfter, challengedEloAfter, roomName,
+      winnerId, verdict, challengerEloAfter, challengedEloAfter, roomName, JSON.stringify(moments),
     );
 
     const payload = {
+      moments,
       winnerId, verdict,
       challengerEloChange: challengerEloAfter - (match.challengerEloBefore ?? 1200),
       challengedEloChange: challengedEloAfter - (match.challengedEloBefore ?? 1200),
@@ -4193,6 +4267,8 @@ app.get("/api/match/:roomName/tape", heavyReadLimiter, async (req, res) => {
         isRapid: !!match.isRapid,
         // A bracket match's way back is its bracket, not Battle Grounds.
         tournamentId: match.tournamentId ?? null,
+        // The round's named moments, for the tape's headline.
+        moments: parseMoments(match.moments),
       },
       sideA: { ...sideStats(sideAId), label: prop[0]?.labelA ?? nameOf(sideAId) },
       sideB: { ...sideStats(other), label: prop[0]?.labelB ?? nameOf(other) },
@@ -4521,6 +4597,7 @@ async function settleRapidOnBar(roomName: string, forced?: { by: string; reason:
       forced
         ? `${endedBy} The leader on the bar takes it, at ${lead}%.`
         : `Ahead on the proposition bar at ${lead}% when you both agreed to move on.`,
+      { moments: true },   // won on the bar: a real result, worth headlining
     ).catch(() => null);
   } catch (e) { console.error("[settleRapidOnBar]", e); }
 }
@@ -10573,6 +10650,9 @@ async function start() {
     // 'active' (the opponent was still arguing — counts toward the daily cap)
     // or 'quiet' (the opponent had stopped replying — doesn't).
     await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndBy" TEXT`);
+    // The round's named moments (comeback, clutch, upset…), as JSON — see
+    // computeMatchMoments. Set once, when the match is decided.
+    await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "moments" TEXT`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndReason" TEXT`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "CompetitiveMatch" ADD COLUMN IF NOT EXISTS "forcedEndAt" TIMESTAMP`);
     await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "CompetitiveMatch_forcedEnd_idx" ON "CompetitiveMatch"("forcedEndBy","forcedEndAt")`);

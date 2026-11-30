@@ -7,6 +7,7 @@ import Link from "next/link";
 import { api } from "@/lib/api";
 import MatchCoach from "@/components/MatchCoach";
 import { ArrowLeft, TrendingUp, TrendingDown, Minus } from "lucide-react";
+import MatchMoments from "@/components/MatchMoments";
 
 const SERVER = process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:3001";
 
@@ -25,6 +26,7 @@ interface Tape {
     roomName: string; status: string; winnerId: string | null; verdict: string | null;
     completedAt: string | null; categoryLabel: string | null; isRapid?: boolean;
     tournamentId?: string | null;
+    moments?: { key: string; title: string; detail: string }[];
   };
   sideA: Side; sideB: Side;
   trajectory: { exchange: number; priceA: number }[];
@@ -194,6 +196,8 @@ export default function MatchReviewPage() {
           {sideA.label} <span className="text-gray-500 dark:text-gray-400">vs</span> {sideB.label}
         </p>
         {match.verdict && <p className="mt-2 text-sm italic leading-relaxed text-gray-700 dark:text-gray-300">&ldquo;{match.verdict}&rdquo;</p>}
+        {/* The round's named moments — what the tape is worth replaying for. */}
+        {(match.moments?.length ?? 0) > 0 && <div className="mt-3"><MatchMoments moments={match.moments} size="sm" /></div>}
       </header>
 
       {/* How the bar moved */}

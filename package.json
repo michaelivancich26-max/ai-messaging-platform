@@ -18,7 +18,8 @@
     "fishbowl:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-fishbowl.ts",
     "stats:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-stats.ts",
     "races:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-races.ts",
-    "leftovers:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-leftovers.ts"
+    "leftovers:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-leftovers.ts",
+    "moments:verify": "node --env-file=.env -r ts-node/register/transpile-only scripts/verify-moments.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.36.3",

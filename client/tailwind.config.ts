@@ -73,6 +73,44 @@ const config: Config = {
         shimmer: {
           "100%": { transform: "translateX(100%)" },
         },
+        // Rapid: a verdict stamp slamming onto a reply, then fading.
+        stampIn: {
+          "0%": { opacity: "0", transform: "translate(-50%, -50%) rotate(-14deg) scale(2.4)" },
+          "18%": { opacity: "1", transform: "translate(-50%, -50%) rotate(-10deg) scale(0.92)" },
+          "28%": { transform: "translate(-50%, -50%) rotate(-10deg) scale(1.04)" },
+          "36%": { transform: "translate(-50%, -50%) rotate(-10deg) scale(1)" },
+          "80%": { opacity: "1" },
+          "100%": { opacity: "0", transform: "translate(-50%, -50%) rotate(-10deg) scale(1)" },
+        },
+        // The reply a REFUTED stamp lands on takes the hit.
+        shake: {
+          "0%, 100%": { transform: "translateX(0)" },
+          "15%": { transform: "translateX(-5px)" },
+          "30%": { transform: "translateX(4px)" },
+          "45%": { transform: "translateX(-3px)" },
+          "60%": { transform: "translateX(2px)" },
+          "75%": { transform: "translateX(-1px)" },
+        },
+        // A swing's "+14" lifting off the reply / bar that caused it.
+        swingFloat: {
+          "0%": { opacity: "0", transform: "translateY(6px) scale(0.7)" },
+          "15%": { opacity: "1", transform: "translateY(0) scale(1.15)" },
+          "30%": { transform: "translateY(0) scale(1)" },
+          "75%": { opacity: "1", transform: "translateY(-6px)" },
+          "100%": { opacity: "0", transform: "translateY(-14px)" },
+        },
+        // A big swing: the bar flares.
+        swingFlare: {
+          "0%": { boxShadow: "0 0 0 0 rgba(251,146,60,0)" },
+          "30%": { boxShadow: "0 0 0 4px rgba(251,146,60,0.55)" },
+          "100%": { boxShadow: "0 0 0 10px rgba(251,146,60,0)" },
+        },
+        // A named moment's title card arriving on the result.
+        momentIn: {
+          "0%": { opacity: "0", transform: "translateY(-8px) scale(1.25)", letterSpacing: "0.3em" },
+          "60%": { opacity: "1", transform: "translateY(0) scale(0.98)" },
+          "100%": { opacity: "1", transform: "translateY(0) scale(1)" },
+        },
       },
       animation: {
         fadeIn: "fadeIn 200ms ease-out",
@@ -82,6 +120,11 @@ const config: Config = {
         pulseGlow: "pulseGlow 1.6s ease-in-out infinite",
         barFlash: "barFlash 600ms ease-out",
         shimmer: "shimmer 1.4s infinite",
+        stampIn: "stampIn 1600ms cubic-bezier(0.2,0.9,0.3,1.2) both",
+        shake: "shake 420ms ease-out 180ms",
+        swingFloat: "swingFloat 1800ms ease-out both",
+        swingFlare: "swingFlare 900ms ease-out",
+        momentIn: "momentIn 520ms cubic-bezier(0.16,1,0.3,1) both",
       },
     },
   },
