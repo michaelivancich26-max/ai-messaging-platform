@@ -682,8 +682,57 @@ async function isFishbowlSpectator(userId: string, room: { id: string } | null |
 const SPECTATOR_WATCHES = "You're spectating — request a seat to take part.";
 
 // Seat changes are count-then-write; this serialises them per room so two
-// joiners (or two grants) can't both take the last seat.
+// joiners (or two grants) can't both take the last seat. Membership against a
+// room's maxMembers uses it too.
 const seatLockKey = (roomId: string) => `fishbowl-seats:${roomId}`;
+
+// A room's member limit. Rooms could be created and edited with "Max N
+// members", and nothing ever read it back: every join, password entry and
+// invite added a member regardless. Members already in, the owner and admins
+// are never refused.
+async function roomFullFor(
+  db: { $queryRawUnsafe: typeof prisma.$queryRawUnsafe },
+  userId: string,
+  room: { id: string; creatorId: string | null; maxMembers?: number | null },
+): Promise<boolean> {
+  const max = Number(room.maxMembers ?? 0);
+  if (!max || room.creatorId === userId) return false;
+  const rows = await db.$queryRawUnsafe<{ member: boolean; n: number; admin: boolean }[]>(
+    `SELECT EXISTS (SELECT 1 FROM "RoomMember" WHERE "roomId" = $1 AND "userId" = $2) AS member,
+            (SELECT COUNT(*)::int FROM "RoomMember" WHERE "roomId" = $1) AS n,
+            COALESCE((SELECT "isAdmin" FROM "User" WHERE id = $2), false) AS admin`, room.id, userId);
+  const r = rows[0];
+  return !!r && !r.member && !r.admin && Number(r.n) >= max;
+}
+const ROOM_FULL = "This room is full.";
+
+// Make someone a member — the one way in for /join, /auth and accepted
+// invites. Under the room's lock: refuses a newcomer to a full room, and in a
+// fishbowl takes a seat only if one is free (spectator otherwise). /auth and
+// invites used to upsert a plain member, i.e. a seated PARTICIPANT, so a
+// fishbowl's seat count could be skipped by going through either.
+// Returns the member's role, or null if the room is full.
+async function admitToRoom(
+  userId: string,
+  room: { id: string; creatorId: string | null; maxMembers?: number | null; isFishbowl?: boolean | null; fishbowlSeats?: number | null },
+): Promise<string | null> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, seatLockKey(room.id));
+    if (await roomFullFor(tx, userId, room)) return null;
+    let role = "PARTICIPANT";
+    if (room.isFishbowl && room.creatorId !== userId) {
+      const [{ n }] = await tx.$queryRawUnsafe<{ n: number }[]>(
+        `SELECT COUNT(*)::int AS n FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id);
+      role = Number(n) < Number(room.fishbowlSeats ?? 4) ? "PARTICIPANT" : "SPECTATOR";
+    }
+    await tx.$executeRawUnsafe(
+      `INSERT INTO "RoomMember" (id, "userId", "roomId", "role") VALUES (gen_random_uuid()::text, $1, $2, $3)
+       ON CONFLICT ("userId", "roomId") DO NOTHING`, userId, room.id, role);
+    const [row] = await tx.$queryRawUnsafe<{ role: string }[]>(
+      `SELECT "role" FROM "RoomMember" WHERE "userId" = $1 AND "roomId" = $2`, userId, room.id);
+    return row?.role ?? role;
+  });
+}
 
 // A seat taken away takes its standing in the debate with it: their side, any
 // pass-turn vote, and the floor if they hold it — a spectator holding the floor
@@ -1123,6 +1172,12 @@ io.on("connection", (socket) => {
         const ru = await prisma.user.findUnique({ where: { id: socketUser.id }, select: { isAdmin: true } });
         if (!ru?.isAdmin) { socket.emit("kicked", { roomId }); return; }
       }
+      // A full room admits its members, not newcomers. (Spectating a match
+      // isn't membership, and matches have no limit.)
+      if (await roomFullFor(prisma, socketUser.id, room as any)) {
+        socket.emit("roomFull", { roomId, message: ROOM_FULL });
+        return;
+      }
 
       socket.data.roomDbId = room.id;
       socket.data.roomId = roomId;
@@ -1215,7 +1270,15 @@ io.on("connection", (socket) => {
           if (spectatorChatChannelId) socket.join(`channel:${spectatorChatChannelId}`);
         } catch { /* ignore */ }
       }
-      socket.emit("roomMeta", { ...roomMeta, stances, stanceCooldown, isFishbowl: metaIsFishbowl, fishbowlSeats: metaFishbowlSeats, spectatorChatChannelId, matchConfig: metaMatchConfig, isBotRoom: metaIsBotRoom, botId: metaBotId, slowModeSeconds: metaSlowMode, isLocked: metaIsLocked, moderatorIds: metaModeratorIds, mutedUserIds: metaMutedIds, myMuteUntil: metaMyMuteUntil });
+      // A custom opponent isn't in the client's built-in bot list, so the room
+      // header read "vs Bot". Its name comes along with the room.
+      let metaBotName: string | null = null;
+      if (metaIsBotRoom && metaBotId && !isBuiltinBot(metaBotId)) {
+        const b = await prisma.$queryRawUnsafe<{ name: string }[]>(
+          `SELECT name FROM "CustomBot" WHERE id = $1 LIMIT 1`, metaBotId).catch(() => [] as { name: string }[]);
+        metaBotName = b[0]?.name ?? "Custom opponent";
+      }
+      socket.emit("roomMeta", { ...roomMeta, stances, stanceCooldown, isFishbowl: metaIsFishbowl, fishbowlSeats: metaFishbowlSeats, spectatorChatChannelId, matchConfig: metaMatchConfig, isBotRoom: metaIsBotRoom, botId: metaBotId, botName: metaBotName, slowModeSeconds: metaSlowMode, isLocked: metaIsLocked, moderatorIds: metaModeratorIds, mutedUserIds: metaMutedIds, myMuteUntil: metaMyMuteUntil });
 
       // Bot rooms: emit history (no channels, so this is the only delivery path)
       // and trigger bot opening if botFirst is set
@@ -1923,10 +1986,8 @@ io.on("connection", (socket) => {
       if (accepted && notif.roomId) {
         const room = await prisma.room.findUnique({ where: { id: notif.roomId } });
         if (room) {
-          await prisma.roomMember.upsert({
-            where: { userId_roomId: { userId: socketUser.id, roomId: room.id } },
-            update: {}, create: { userId: socketUser.id, roomId: room.id },
-          });
+          // An invite doesn't add a seat to a full room.
+          if (!(await admitToRoom(socketUser.id, room))) { socket.emit("error", { message: ROOM_FULL }); return; }
           socket.emit("inviteAccepted", { roomName: room.name, isDM: room.isDM });
         }
       }
@@ -2898,29 +2959,11 @@ app.post("/api/rooms/:name/join", async (req, res) => {
 
     let role = "PARTICIPANT";
     if (!existing) {
-      const fishbowl = !!(room as any).isFishbowl && room.creatorId !== userId;
-      // Count and insert under the room's seat lock, with the role set in the
-      // insert itself. Count-then-create let simultaneous joiners all take the
-      // last seat, and creating as PARTICIPANT before demoting left a window
-      // where an overflow joiner was seated.
-      role = await prisma.$transaction(async (tx) => {
-        let r = "PARTICIPANT";
-        if (fishbowl) {
-          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, seatLockKey(room.id));
-          const countRows = await tx.$queryRawUnsafe<{ count: string }[]>(
-            `SELECT COUNT(*)::text as count FROM "RoomMember" WHERE "roomId" = $1 AND "role" = 'PARTICIPANT'`, room.id
-          );
-          const seats = (room as any).fishbowlSeats ?? 4;
-          r = parseInt(countRows[0]?.count ?? "0") < seats ? "PARTICIPANT" : "SPECTATOR";
-        }
-        await tx.$executeRawUnsafe(
-          `INSERT INTO "RoomMember" (id, "userId", "roomId", "role") VALUES (gen_random_uuid()::text, $1, $2, $3)
-           ON CONFLICT ("userId", "roomId") DO NOTHING`, userId, room.id, r,
-        );
-        const [row] = await tx.$queryRawUnsafe<{ role: string }[]>(
-          `SELECT "role" FROM "RoomMember" WHERE "userId" = $1 AND "roomId" = $2`, userId, room.id);
-        return row?.role ?? r;
-      });
+      // Seat and member limit both decided under the room's lock, with the
+      // role set in the insert itself (see admitToRoom).
+      const admitted = await admitToRoom(userId, room as any);
+      if (!admitted) return res.status(409).json({ error: ROOM_FULL, code: "room_full" });
+      role = admitted;
     } else {
       role = (existing as any).role ?? "PARTICIPANT";
     }
@@ -4145,6 +4188,8 @@ app.get("/api/match/:roomName/tape", heavyReadLimiter, async (req, res) => {
         // Which mode this was. The tape is shared, so without it the page sends
         // a rapid player "back" to Battle Grounds, which they were never in.
         isRapid: !!match.isRapid,
+        // A bracket match's way back is its bracket, not Battle Grounds.
+        tournamentId: match.tournamentId ?? null,
       },
       sideA: { ...sideStats(sideAId), label: prop[0]?.labelA ?? nameOf(sideAId) },
       sideB: { ...sideStats(other), label: prop[0]?.labelB ?? nameOf(other) },
@@ -9207,7 +9252,9 @@ app.post("/api/rooms/:name/auth", passwordLimiter, async (req, res) => {
       // as the "password" made you a member of those (DMs aren't isPrivate), and
       // membership is what restUserInRoom reads as access.
       const fixed = isMatchRoomName(room.name) || room.name.startsWith("arena-") || room.isDM;
-      if (userId && !fixed) await prisma.roomMember.upsert({ where: { userId_roomId: { userId, roomId: room.id } }, update: {}, create: { userId, roomId: room.id } });
+      if (userId && !fixed && !(await admitToRoom(userId, room as any))) {
+        return res.status(409).json({ error: ROOM_FULL, code: "room_full" });
+      }
       return res.json({ ok: true });
     }
     // Per-(user,room) brute-force brake, on top of the per-user passwordLimiter.
@@ -9215,7 +9262,8 @@ app.post("/api/rooms/:name/auth", passwordLimiter, async (req, res) => {
     const valid = await bcrypt.compare(password, room.password);
     if (valid && userId) {
       pwClear(userId, name);
-      await prisma.roomMember.upsert({ where: { userId_roomId: { userId, roomId: room.id } }, update: {}, create: { userId, roomId: room.id } });
+      // The right password gets you through the door, not past the limit.
+      if (!(await admitToRoom(userId, room as any))) return res.status(409).json({ error: ROOM_FULL, code: "room_full" });
     } else if (!valid && userId) {
       pwRecordFail(userId, name);
     }
@@ -9298,7 +9346,13 @@ app.patch("/api/rooms/:name", async (req, res) => {
     const data: any = {};
     if (description !== undefined) data.description = description?.trim().slice(0, 200) || null;
     if (proposition !== undefined) data.proposition = proposition?.trim().slice(0, 300) || null;
-    if (maxMembers !== undefined) data.maxMembers = maxMembers;
+    // The same range room creation enforces. Lowering it below the current
+    // count keeps everyone in; it only stops new members.
+    if (maxMembers !== undefined) {
+      const m = maxMembers === null ? null : Math.round(Number(maxMembers));
+      if (m !== null && (!Number.isFinite(m) || m < 2 || m > 500)) return res.status(400).json({ error: "Max members must be between 2 and 500." });
+      data.maxMembers = m;
+    }
     if (isPrivate !== undefined) {
       data.isPrivate = isPrivate;
       if (!isPrivate) data.password = null;
@@ -9724,6 +9778,16 @@ app.post("/api/me/delete", async (req, res) => {
     liveUntil.delete(userId);
 
     await prisma.$executeRawUnsafe(`DELETE FROM "Notification" WHERE "userId" = $1 OR "fromUserId" = $1`, userId).catch(() => {});
+    // Their direct messages. The comment above always promised "private
+    // communications" are purged, and DMs weren't: every message the user
+    // sent in a DM stayed, readable by the other person under "Former member".
+    // The other person's own messages are theirs and stay. (Reactions and any
+    // claim rows on these messages go with them — both cascade.) Not wrapped in
+    // a swallowed catch: a privacy deletion that silently failed would be
+    // reported as done.
+    await prisma.$executeRawUnsafe(
+      `DELETE FROM "Message" WHERE "userId" = $1
+         AND "roomId" IN (SELECT id FROM "Room" WHERE "isDM" = true)`, userId);
     await prisma.$executeRawUnsafe(`DELETE FROM "PasswordResetToken" WHERE "userId" = $1`, userId).catch(() => {});
     await prisma.$executeRawUnsafe(`DELETE FROM "EmailVerificationToken" WHERE "userId" = $1`, userId).catch(() => {});
     await prisma.$executeRawUnsafe(`DELETE FROM "DebateQueue" WHERE "userId" = $1`, userId).catch(() => {});

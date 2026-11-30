@@ -10,7 +10,8 @@ interface FunctionItem {
 }
 
 interface Props {
-  onSummarize: () => void;
+  /** Omitted where an AI summary isn't offered (in a match, it's an assistant for one side). */
+  onSummarize?: () => void;
   summarizing: boolean;
 }
 
@@ -36,10 +37,10 @@ export default function FunctionsBar({ onSummarize, summarizing }: Props) {
   }
 
   const functions: FunctionItem[] = [
-    {
+    ...(onSummarize ? [{
       label: "Summarize",
       loading: summarizing,
-      onClick: () => { onSummarize(); setOpen(false); },
+      onClick: () => { onSummarize?.(); setOpen(false); },
       icon: summarizing ? (
         <svg className="h-4 w-4 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
           <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
@@ -50,7 +51,7 @@ export default function FunctionsBar({ onSummarize, summarizing }: Props) {
           <path fillRule="evenodd" d="M2 4.75A.75.75 0 0 1 2.75 4h14.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 4.75Zm0 10.5a.75.75 0 0 1 .75-.75h7.5a.75.75 0 0 1 0 1.5h-7.5a.75.75 0 0 1-.75-.75ZM2 10a.75.75 0 0 1 .75-.75h14.5a.75.75 0 0 1 0 1.5H2.75A.75.75 0 0 1 2 10Z" clipRule="evenodd" />
         </svg>
       ),
-    },
+    }] : []),
     {
       label: "Share Link",
       onClick: handleShareLink,

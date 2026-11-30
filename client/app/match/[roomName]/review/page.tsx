@@ -24,6 +24,7 @@ interface Tape {
   match: {
     roomName: string; status: string; winnerId: string | null; verdict: string | null;
     completedAt: string | null; categoryLabel: string | null; isRapid?: boolean;
+    tournamentId?: string | null;
   };
   sideA: Side; sideB: Side;
   trajectory: { exchange: number; priceA: number }[];
@@ -150,9 +151,9 @@ export default function MatchReviewPage() {
       <div className="mx-auto max-w-3xl space-y-5 px-4 py-6 md:py-8">
         {/* Back to the mode you actually played. Unknown while the tape loads,
             and Battle Grounds is the safe default — it owns the /match route. */}
-        <Link href={tape?.match.isRapid ? "/rapid" : "/compete"}
+        <Link href={tape?.match.isRapid ? "/rapid" : tape?.match.tournamentId ? `/tournaments/${tape.match.tournamentId}` : "/compete"}
           className="-my-2 inline-flex min-h-11 items-center gap-1.5 py-2 text-xs font-semibold text-gray-600 transition-colors hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-100">
-          <ArrowLeft className="h-3.5 w-3.5" aria-hidden /> {tape?.match.isRapid ? "Rapid Fire" : "Battle Grounds"}
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden /> {tape?.match.isRapid ? "Rapid Fire" : tape?.match.tournamentId ? "The bracket" : "Battle Grounds"}
         </Link>
         {children}
       </div>
@@ -169,6 +170,10 @@ export default function MatchReviewPage() {
 
   const { match, sideA, sideB, trajectory, biggestSwing } = tape;
   const iWon = match.winnerId && match.winnerId === me;
+  // The tape is shareable. Anyone who wasn't a debater read "You lost" just for
+  // not being the winner; they get the result in the third person instead.
+  const iPlayed = !!me && (sideA.userId === me || sideB.userId === me);
+  const winnerName = match.winnerId === sideA.userId ? sideA.label : match.winnerId === sideB.userId ? sideB.label : null;
   const voided = match.status === "void";
   const swingPts = biggestSwing ? Math.round(Math.abs(biggestSwing.delta) * 100) : 0;
   const SwingIcon = !biggestSwing ? Minus : biggestSwing.delta > 0 ? TrendingUp : TrendingDown;
@@ -180,7 +185,9 @@ export default function MatchReviewPage() {
           The tape{match.categoryLabel ? ` · ${match.categoryLabel}` : ""}
         </p>
         <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-gray-900 dark:text-white md:text-3xl">
-          {voided ? "No result" : iWon ? "You won" : match.winnerId ? "You lost" : "Match review"}
+          {voided ? "No result"
+            : !iPlayed ? (winnerName ? `${winnerName} won` : "Match review")
+            : iWon ? "You won" : match.winnerId ? "You lost" : "Match review"}
         </h1>
         <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
           {/* The app's secondary token. The inverted 400/600 pair reads at 2.4:1. */}
