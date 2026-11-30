@@ -22,6 +22,8 @@ import UserProfileModal from "@/components/UserProfileModal";
 import SidebarChat from "@/components/SidebarChat";
 import RapidAftermath from "@/components/RapidAftermath";
 import RapidThread, { type RapidSide } from "@/components/RapidThread";
+import { playStamp, playSwing, playMoment, sfxMuted, setSfxMuted } from "@/lib/sfx";
+import MatchMoments from "@/components/MatchMoments";
 import MatchCoach from "@/components/MatchCoach";
 import SubDebateModal from "@/components/SubDebateModal";
 import ScoreBreakdownPanel from "@/components/ScoreBreakdownPanel";
@@ -44,6 +46,11 @@ const pendingRapidLeave: Map<string, ReturnType<typeof setTimeout>> =
 // Messages each side needs before a Rapid round can produce a result. Mirrors
 // RAPID_MIN_MESSAGES on the server.
 const RAPID_FLOOR = 3;
+
+// A swing: the bar moving this much (0–1) in one update. Big ones get the
+// louder treatment.
+const SWING_MIN = 0.08;
+const SWING_BIG = 0.15;
 
 // Mirrors isMatchRoomName on the server: comp-… (Rapid, Battle Grounds, team)
 // and trn-… (tournament bracket matches).
@@ -167,6 +174,8 @@ export default function RoomPage() {
     challengerEloChange?: number;
     challengedEloChange?: number;
     challengerEloAfter?: number;
+    // Named moments (comeback, clutch, upset…), decided by the server at settle.
+    moments?: { key: string; title: string; detail: string }[];
     challengedEloAfter?: number;
     // team fields
     isTeam?: boolean;
@@ -179,6 +188,16 @@ export default function RoomPage() {
   const [propositionScore, setPropositionScore] = useState(50); // 0=bot winning, 100=human winning
   // The live proposition bar (sharpened), shown to all parties in competitive rooms
   const [propPriceA, setPropPriceA] = useState(0.5);
+  // Rapid's moments, as they happen. Verdicts that arrived live get a stamp
+  // (cleared when it has played); a big move of the bar is a swing,
+  // credited to the reply whose verdict caused it.
+  const [freshVerdicts, setFreshVerdicts] = useState<Record<string, { status: string; key: number }>>({});
+  const [swing, setSwing] = useState<{ messageId: string | null; deltaA: number; authorIsA: boolean | null; key: number } | null>(null);
+  const [sfxOn, setSfxOn] = useState(true);
+  useEffect(() => { setSfxOn(!sfxMuted()); }, []);
+  const lastPriceRef = useRef<number | null>(null);
+  const lastVerdictRef = useRef<{ messageId: string; claimantId: string; at: number } | null>(null);
+  const momentKey = useRef(0);
   const [propLabels, setPropLabels] = useState<{ a: string; b: string } | null>(null);
   const [timeLeft, setTimeLeft] = useState<number | null>(null); // seconds remaining
   const lastScoredLenRef = useRef(0);
@@ -292,6 +311,18 @@ export default function RoomPage() {
     });
     socket.on("claimVerdict", ({ claimId, messageId, status, reasoning, claimantId, challengeCount, score, relevance, evidence, logic, impact }: { claimId: string; messageId: string; status: ClaimInfo["status"]; reasoning: string; claimantId: string; challengeCount: number; score?: number; relevance?: number; evidence?: number; logic?: number; impact?: number }) => {
       setClaims(prev => ({ ...prev, [messageId]: { id: claimId, messageId, claimantId, status, reasoning, challengeCount, score, relevance, evidence, logic, impact } }));
+      // A live verdict in a Rapid round: stamp it, and remember it — the bar
+      // update it triggers follows within a moment, and is credited to it.
+      if (isRapidMatchRef.current && status !== "PENDING") {
+        const key = ++momentKey.current;
+        setFreshVerdicts(prev => ({ ...prev, [messageId]: { status, key } }));
+        setTimeout(() => setFreshVerdicts(prev => {
+          if (prev[messageId]?.key !== key) return prev;
+          const next = { ...prev }; delete next[messageId]; return next;
+        }), 1700);
+        lastVerdictRef.current = { messageId, claimantId, at: Date.now() };
+        playStamp(status);
+      }
     });
     socket.on("credibilityUpdate", (score: CredScore) => {
       setCredibilityScores(prev => ({ ...prev, [score.userId]: score }));
@@ -451,7 +482,11 @@ export default function RoomPage() {
           winnerId: data.winnerId, challengerId: data.challengerId, challengedId: data.challengedId,
           challengerEloChange: data.challengerEloChange, challengedEloChange: data.challengedEloChange,
           challengerEloAfter: data.challengerEloAfter, challengedEloAfter: data.challengedEloAfter,
+          moments: Array.isArray(data.moments) ? data.moments : [],
         });
+        // The round just ended live, in front of whoever is here: a moment
+        // gets its sting. (Not on reload — that path sets the result quietly.)
+        if (isRapidMatchRef.current && Array.isArray(data.moments) && data.moments.length) playMoment();
       }
       setRapidScoring(false);
       setMatchState("ended");
@@ -737,6 +772,10 @@ export default function RoomPage() {
   }, [isCompetitiveRoom, isBotRoom, userId, (roomMeta as any)?.matchConfig, roomMeta?.creatorId]);
   const isTeamMatch = !!parsedMatchConfig?.isTeam;
   const isRapidMatch = !!parsedMatchConfig?.isRapid;
+  const isRapidMatchRef = useRef(false);
+  isRapidMatchRef.current = isRapidMatch;
+  const challengerIdRef = useRef<string | null>(null);
+  challengerIdRef.current = parsedMatchConfig?.challengerId ?? null;
   // A bracket match: unranked, and its way back is the bracket, not Battle Grounds.
   const tournamentHref = roomId.startsWith("trn-")
     ? (parsedMatchConfig?.tournamentId ? `/tournaments/${parsedMatchConfig.tournamentId}` : "/tournaments")
@@ -863,6 +902,7 @@ export default function RoomPage() {
             challengedEloChange: data.challengedEloAfter - (data.challengedEloBefore ?? 1200),
             challengerEloAfter: data.challengerEloAfter,
             challengedEloAfter: data.challengedEloAfter,
+            moments: (() => { try { const v = typeof data.moments === "string" ? JSON.parse(data.moments) : data.moments; return Array.isArray(v) ? v : []; } catch { return []; } })(),
           });
           setMatchState("ended");
         }
@@ -946,10 +986,28 @@ export default function RoomPage() {
         if (!active || !d?.proposition) return;
         setPropLabels({ a: d.proposition.labelA, b: d.proposition.labelB });
         setPropPriceA(d.proposition.priceA);
+        lastPriceRef.current = d.proposition.priceA;
       })
       .catch(() => {});
     const socket = getSocket();
-    const onUpdate = (x: { roomName: string; priceA: number }) => { if (x.roomName === roomId) setPropPriceA(x.priceA); };
+    const onUpdate = (x: { roomName: string; priceA: number }) => {
+      if (x.roomName !== roomId) return;
+      const prev = lastPriceRef.current;
+      lastPriceRef.current = x.priceA;
+      setPropPriceA(x.priceA);
+      // A swing: the bar moving SWING_MIN or more in one update. Credited to
+      // the reply whose verdict just landed, if one did (the update follows it).
+      if (!isRapidMatchRef.current || prev == null) return;
+      const deltaA = x.priceA - prev;
+      if (Math.abs(deltaA) < SWING_MIN) return;
+      const v = lastVerdictRef.current;
+      const recent = v && Date.now() - v.at < 6000 ? v : null;
+      const challengerId = challengerIdRef.current;
+      const key = ++momentKey.current;
+      setSwing({ messageId: recent?.messageId ?? null, deltaA, authorIsA: recent ? recent.claimantId === challengerId : null, key });
+      setTimeout(() => setSwing(s => (s?.key === key ? null : s)), 1900);
+      playSwing(Math.abs(deltaA) >= SWING_BIG);
+    };
     const onSettled = (x: { roomName: string; priceA: number }) => { if (x.roomName === roomId) setPropPriceA(x.priceA); };
     socket.on("propositionUpdate", onUpdate);
     socket.on("propositionSettled", onSettled);
@@ -1920,6 +1978,18 @@ export default function RoomPage() {
               className="text-[11px] font-semibold text-gray-500 underline decoration-dotted underline-offset-2 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200">
               how it moves
             </button>
+            {isRapidMatch && (
+              <button onClick={() => { const on = !sfxOn; setSfxOn(on); setSfxMuted(!on); }}
+                aria-pressed={sfxOn} title={sfxOn ? "Mute round sounds" : "Turn round sounds on"}
+                className="rounded p-0.5 text-gray-500 transition-colors hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200">
+                <span className="sr-only">{sfxOn ? "Mute round sounds" : "Turn round sounds on"}</span>
+                {sfxOn ? (
+                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden><path d="M10 3.75a.75.75 0 0 0-1.264-.546L4.703 7H3.167a.75.75 0 0 0-.7.48A6.985 6.985 0 0 0 2 10c0 .887.165 1.737.468 2.52.111.29.39.48.7.48h1.535l4.033 3.796A.75.75 0 0 0 10 16.25V3.75ZM15.95 5.05a.75.75 0 0 0-1.06 1.061 5.5 5.5 0 0 1 0 7.778.75.75 0 0 0 1.06 1.06 7 7 0 0 0 0-9.899Z" /><path d="M13.829 7.172a.75.75 0 0 0-1.061 1.06 2.5 2.5 0 0 1 0 3.536.75.75 0 0 0 1.06 1.06 4 4 0 0 0 0-5.656Z" /></svg>
+                ) : (
+                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden><path d="M10.047 3.062a.75.75 0 0 1 .453.688v12.5a.75.75 0 0 1-1.264.546L5.203 13H2.667a.75.75 0 0 1-.7-.48A6.985 6.985 0 0 1 1.5 10c0-.887.165-1.737.468-2.52a.75.75 0 0 1 .7-.48h2.535l4.033-3.796a.75.75 0 0 1 .811-.142ZM13.78 7.22a.75.75 0 1 0-1.06 1.06L14.44 10l-1.72 1.72a.75.75 0 0 0 1.06 1.06l1.72-1.72 1.72 1.72a.75.75 0 1 0 1.06-1.06L16.56 10l1.72-1.72a.75.75 0 0 0-1.06-1.06L15.5 8.94l-1.72-1.72Z" /></svg>
+                )}
+              </button>
+            )}
             {winCondition.type === "proposition" && (
               <span className="text-[11px] text-gray-500 dark:text-gray-400">· win at {(winCondition as { type: "proposition"; threshold: number }).threshold}%</span>
             )}
@@ -1968,6 +2038,28 @@ export default function RoomPage() {
               </div>
             )}
           </div>
+          {(() => {
+            // A swing, as the viewer sees the bar: which way it went, and by how much.
+            if (!swing || !isRapidMatch) return null;
+            const leftGain = mySide === "B" ? -swing.deltaA : swing.deltaA;
+            const pts = Math.round(Math.abs(leftGain) * 100);
+            return (
+              <div className="relative h-0">
+                <span key={swing.key} aria-live="polite"
+                  // Centred on the bar itself (not above it, where it covered the
+                  // Move on / End now buttons), on the side that gained.
+                  className={`pointer-events-none absolute top-[-5px] z-10 rounded-full px-2.5 py-0.5 text-sm font-black tabular-nums text-white shadow-lg ring-2 ring-white dark:ring-gray-950 motion-safe:animate-swingFloat ${leftGain >= 0 ? "left-[18%] bg-emerald-500" : "right-[18%] bg-rose-500"}`}>
+                  {leftGain >= 0 ? "◀ +" : "+"}{pts}{leftGain >= 0 ? "" : " ▶"}
+                </span>
+              </div>
+            );
+          })()}
+          <div className="relative">
+          {/* A big swing flares the bar. Its own element, so the bar itself
+              never remounts and keeps sliding to the new split. */}
+          {swing && isRapidMatch && Math.abs(swing.deltaA) >= SWING_BIG && (
+            <span key={`flare-${swing.key}`} aria-hidden className="pointer-events-none absolute inset-0 rounded-full motion-safe:animate-swingFlare" />
+          )}
           <div className="relative flex h-3.5 overflow-hidden rounded-full bg-gray-100 shadow-inner dark:bg-gray-800">
             <div className="bg-emerald-500 transition-all duration-700" style={{ width: `${Math.round(leftPrice * 100)}%` }} />
             <div className="bg-rose-500 transition-all duration-700" style={{ width: `${Math.round((1 - leftPrice) * 100)}%` }} />
@@ -1975,6 +2067,7 @@ export default function RoomPage() {
             <div className="pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-white/70 dark:bg-gray-950/60" />
             {/* Pulse acknowledging each shift; the segments keep their own 700ms tween. */}
             <div key={Math.round(propPriceA * 100)} className="pointer-events-none absolute inset-0 bg-white opacity-0 motion-safe:animate-barFlash" />
+          </div>
           </div>
           <div className="mt-1.5 flex items-start justify-between gap-3 text-[11px]">
             <span className={`font-semibold ${leftPrice >= 0.5 ? "text-emerald-700 dark:text-emerald-300" : "text-emerald-700/60 dark:text-emerald-300/50"}`}>
@@ -2144,6 +2237,7 @@ export default function RoomPage() {
                       <h2 className="font-display text-2xl font-bold tracking-tight text-gray-900 dark:text-white">{heading}</h2>
                       <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{matchResult.isTeam ? "Team match" : isRapidMatch ? "Rapid Fire round" : "1v1 match"} · you spectated</p>
                     </div>
+                    <MatchMoments moments={matchResult.moments} />
                     <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
                     <button onClick={() => router.push(isRapidMatch ? "/rapid" : "/compete")} className="w-full rounded-xl bg-orange-700 py-2.5 text-sm font-semibold text-white shadow-glow hover:bg-orange-600 transition-colors active:scale-[0.98] motion-reduce:active:scale-100">
                       {isRapidMatch ? "Back to Rapid Fire" : "Back to Battle Grounds"}
@@ -2226,6 +2320,7 @@ export default function RoomPage() {
                       </h2>
                       <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{isRapidMatch ? "Rapid Fire" : tournamentHref ? "Tournament match" : "Competitive Match"}</p>
                     </div>
+                    <MatchMoments moments={matchResult.moments} />
                     <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 italic">"{matchResult.verdict}"</p>
                     {/* Bracket matches are unranked: no rating moves, so no
                         "+0 → 0" box. The bracket is what advances. */}
@@ -2405,6 +2500,10 @@ export default function RoomPage() {
                   typingName={rapidSides.find((s) => s.id !== userId && typingUsers.has(s.id))?.name ?? null}
                   messageRefs={messageRefs}
                   endRef={bottomRef}
+                  freshVerdicts={freshVerdicts}
+                  swing={swing?.messageId && swing.authorIsA != null
+                    ? { messageId: swing.messageId, points: Math.round((swing.authorIsA ? swing.deltaA : -swing.deltaA) * 100), key: swing.key }
+                    : null}
                 />
               ) : (
               <ChatWindow messages={messages} currentUsername={username} currentUserId={userId} isAdmin={isAdmin} messageRefs={messageRefs} streamingMsgs={streamingMsgs} claims={claims} credibilityScores={credibilityScores} positions={activePositions} stances={activeStances}

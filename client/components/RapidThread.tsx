@@ -20,6 +20,31 @@ interface Props {
   messageRefs?: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   // Scrolled into view as replies arrive; lives inside this scroller.
   endRef?: React.Ref<HTMLDivElement>;
+  // Verdicts that arrived live, by message id — each gets a stamp. The page
+  // removes an entry once its stamp has played.
+  freshVerdicts?: Record<string, { status: string; key: number }>;
+  // The reply that just moved the bar a lot, and by how much (in points, from
+  // its author's side: positive helped them).
+  swing?: { messageId: string; points: number; key: number } | null;
+}
+
+const STAMP: Record<string, { label: string; cls: string }> = {
+  SUPPORTED: { label: "Supported", cls: "border-emerald-600 text-emerald-600 dark:border-emerald-400 dark:text-emerald-400" },
+  REFUTED:   { label: "Refuted",   cls: "border-rose-600 text-rose-600 dark:border-rose-400 dark:text-rose-400" },
+  CONTESTED: { label: "Contested", cls: "border-amber-600 text-amber-600 dark:border-amber-400 dark:text-amber-400" },
+};
+
+// A verdict, landing: a rubber stamp over the reply it judged.
+function VerdictStamp({ status }: { status: string }) {
+  const s = STAMP[status];
+  if (!s) return null;
+  return (
+    <span aria-hidden
+      className={`pointer-events-none absolute left-1/2 top-1/2 z-10 select-none whitespace-nowrap rounded-md border-[3px] bg-white/85 px-3 py-0.5 font-display text-xl font-black uppercase tracking-[0.18em] shadow-sm dark:bg-gray-950/85 motion-safe:animate-stampIn motion-reduce:hidden ${s.cls}`}
+      style={{ transform: "translate(-50%, -50%) rotate(-10deg)" }}>
+      {s.label}
+    </span>
+  );
 }
 
 function ago(iso?: string | null): string {
@@ -55,7 +80,7 @@ function StanceChip({ stance }: { stance: RapidSide["stance"] }) {
 // it, each reply answering the one before. Replies chain down a thread line
 // rather than indenting a level per turn, which would run off a phone screen
 // within a few exchanges.
-export default function RapidThread({ topic, categoryLabel, startedAt, sides, messages, claims, currentUserId, onChallenge, typingName, messageRefs, endRef }: Props) {
+export default function RapidThread({ topic, categoryLabel, startedAt, sides, messages, claims, currentUserId, onChallenge, typingName, messageRefs, endRef, freshVerdicts, swing }: Props) {
   const sideOf = (id: string | null) => sides.find((s) => s.id === id);
   const nameOf = (id: string | null, fallback?: string) => (id === currentUserId ? "You" : sideOf(id)?.name ?? fallback ?? "Debater");
   const replies = messages.filter((m) => m.type !== "summary" && m.type !== "ai_interjection");
@@ -107,6 +132,8 @@ export default function RapidThread({ topic, categoryLabel, startedAt, sides, me
             const isLast = i === replies.length - 1 && !typingName;
             const removed = m.type === "deleted" || !!m.deletedAt;
             const isImage = m.content.startsWith('{"type":"image"');
+            const fresh = freshVerdicts?.[m.id];
+            const swung = swing && swing.messageId === m.id ? swing : null;
             return (
               <li key={m.id} ref={(el) => { if (messageRefs) messageRefs.current[m.id] = el as unknown as HTMLDivElement; }}
                 className="flex gap-3">
@@ -126,9 +153,22 @@ export default function RapidThread({ topic, categoryLabel, startedAt, sides, me
                       Replying to <span className="font-medium text-gray-600 dark:text-gray-300">{prev.userId === currentUserId ? "you" : `@${sideOf(prev.userId)?.name ?? prev.user?.username ?? "them"}`}</span>
                     </p>
                   )}
-                  <p className={`mt-1 whitespace-pre-wrap break-words text-[15px] leading-relaxed ${removed ? "italic text-gray-400 dark:text-gray-500" : "text-gray-800 dark:text-gray-200"} ${m.id.startsWith("temp-") ? "opacity-60" : ""}`}>
-                    {removed ? "Removed by a moderator." : isImage ? "[image]" : m.content}
-                  </p>
+                  {/* The reply, with whatever just happened to it on top. The stamp
+                      is keyed on its verdict, so a second verdict (after a
+                      challenge) plays again; the reply itself never remounts —
+                      that replayed the swing chip when the stamp cleared. */}
+                  <div className={`relative ${fresh?.status === "REFUTED" ? "motion-safe:animate-shake" : ""}`}>
+                    <p className={`mt-1 whitespace-pre-wrap break-words text-[15px] leading-relaxed ${removed ? "italic text-gray-400 dark:text-gray-500" : "text-gray-800 dark:text-gray-200"} ${m.id.startsWith("temp-") ? "opacity-60" : ""}`}>
+                      {removed ? "Removed by a moderator." : isImage ? "[image]" : m.content}
+                    </p>
+                    {fresh && !removed && <VerdictStamp key={fresh.key} status={fresh.status} />}
+                    {swung && (
+                      <span key={swung.key} aria-live="polite"
+                        className={`pointer-events-none absolute -top-3 right-0 rounded-full px-2 py-0.5 text-sm font-black tabular-nums shadow-md motion-safe:animate-swingFloat ${swung.points >= 0 ? "bg-emerald-500 text-white" : "bg-rose-500 text-white"}`}>
+                        {swung.points >= 0 ? "+" : "−"}{Math.abs(swung.points)} swing
+                      </span>
+                    )}
+                  </div>
                   {claim && !removed && (
                     <ClaimBadge claim={claim}
                       canChallenge={!!onChallenge && claim.claimantId !== currentUserId && claim.status !== "PENDING"}
