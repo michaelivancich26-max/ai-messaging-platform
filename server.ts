@@ -744,7 +744,7 @@ const EVENT_TIER: Record<string, keyof typeof SOCKET_TIERS> = {
   sendInvite: "write", respondInvite: "write",
   rapidQueueJoin: "write",
   typing: "light", stopTyping: "light", claimFloor: "light", passTurn: "light",
-  rapidMoveOn: "light", rapidMoveOnCancel: "light", rapidQueueLeave: "light",
+  rapidMoveOn: "light", rapidMoveOnCancel: "light", rapidQueueLeave: "light", rapidLeave: "light",
 };
 // Connection-critical: a client re-emits these on every (re)connect to re-attach to
 // its room/channel, and a dropped one silently detaches the user (they stop getting
@@ -804,6 +804,10 @@ io.on("connection", (socket) => {
   if (!userSockets.has(socketUser.id)) userSockets.set(socketUser.id, new Set());
   userSockets.get(socketUser.id)!.add(socket.id);
 
+  // Back within the grace period — the round they were in carries on.
+  const pendingDrop = rapidDisconnects.get(socketUser.id);
+  if (pendingDrop) { clearTimeout(pendingDrop); rapidDisconnects.delete(socketUser.id); }
+
   socket.on("disconnect", () => {
     leavePresence(socket.id);
     const sids = userSockets.get(socketUser.id);
@@ -811,11 +815,21 @@ io.on("connection", (socket) => {
       sids.delete(socket.id);
       if (sids.size === 0) userSockets.delete(socketUser.id);
     }
-    // Don't pair people who closed the tab, and don't leave their opponent
-    // arguing with nobody. Skipped if they still have another socket open.
+    // Skipped if they still have another socket open.
     if (!userSockets.has(socketUser.id)) {
+      // Never pair someone who closed the tab.
       leaveRapidQueue(socketUser.id).catch(() => {});
-      resolveRapidMatchesFor(socketUser.id).catch(() => {});
+      // But don't forfeit them on the spot either. A refresh, a phone
+      // switching networks, a laptop lid — each is a disconnect, and each used
+      // to hand the opponent the round. A real exit still forfeits, a few
+      // seconds later; walking out through the app forfeits at once (rapidLeave).
+      const uid = socketUser.id;
+      if (!rapidDisconnects.has(uid)) {
+        rapidDisconnects.set(uid, setTimeout(() => {
+          rapidDisconnects.delete(uid);
+          if (!userSockets.has(uid)) resolveRapidMatchesFor(uid).catch(() => {});
+        }, RAPID_RECONNECT_GRACE_MS));
+      }
     }
   });
 
@@ -859,6 +873,25 @@ io.on("connection", (socket) => {
     if (!votes?.delete(socketUser.id)) return;
     if (!votes.size) rapidMoveOnVotes.delete(roomName);
     io.to(roomName).emit("rapidMoveOnWithdrawn", { roomName, by: socketUser.id });
+  });
+
+  // Walking out of a round. "Leaving forfeits" was only enforced on socket
+  // disconnect — but navigating elsewhere in the app keeps the socket open, so
+  // a player who clicked away left the round 'active' and their opponent
+  // pressing "move on" to someone who would never agree.
+  socket.on("rapidLeave", async (payload: { roomName?: string }) => {
+    const roomName = payload?.roomName;
+    if (!roomName) return;
+    try {
+      const rows = await prisma.$queryRawUnsafe<{ roomName: string }[]>(
+        `SELECT "roomName" FROM "CompetitiveMatch"
+         WHERE "roomName"=$1 AND status='active' AND "isRapid"=TRUE AND ($2 IN ("challengerId","challengedId"))
+         LIMIT 1`,
+        roomName, socketUser.id,
+      );
+      if (!rows.length) return;   // not theirs, or already over
+      await forfeitRapidRound(roomName, socketUser.id);
+    } catch (e) { console.error("[rapidLeave]", e); }
   });
 
   socket.on("rapidQueueJoin", async (payload: { categoryId?: string | null }) => {
@@ -1377,6 +1410,29 @@ io.on("connection", (socket) => {
           return;
         }
 
+        // A match is between its debaters. Match rooms are public, so the gate
+        // above admits anyone — and spectating was read-only only on the client,
+        // so opening a round's URL without ?spectate=1 let you post into it.
+        const isCompetitiveRoom = room.name.startsWith("comp-");
+        const match = isCompetitiveRoom ? await matchContext(room.id) : null;
+        if (match && match.participants.length && !match.participants.includes(user.id)) {
+          socket.emit("error", { message: "Only the debaters can speak in this match." });
+          return;
+        }
+        // A Rapid round takes messages only while it's live. Once both sides
+        // agree to end it the round is 'closing' while its last verdicts come in,
+        // and a message slipped into that gap would be judged in time to count
+        // against an opponent who has already stopped.
+        if (match?.isRapid) {
+          const st = await prisma.$queryRawUnsafe<{ status: string }[]>(
+            `SELECT status FROM "CompetitiveMatch" WHERE "roomName"=$1 LIMIT 1`, room.name,
+          );
+          if (st[0] && st[0].status !== "active") {
+            socket.emit("error", { message: st[0].status === "closing" ? "You've both moved on — the round is being scored." : "This round is over." });
+            return;
+          }
+        }
+
         // Enforce fishbowl channel access rules
         let isSidebarMsg = false;
         let isSpectatorChatMsg = false;
@@ -1478,7 +1534,6 @@ io.on("connection", (socket) => {
 
         // Bot auto-reply (fire-and-forget; delay is handled inside respondAsBot)
         // Skip for competitive (human vs human) rooms even if isBotRoom is set
-        const isCompetitiveRoom = room.name.startsWith("comp-");
         if (!isImage && !trivial && !isSidebarMsg && !isSpectatorChatMsg && !isCompetitiveRoom && (room as any).isBotRoom && (room as any).botId) {
           scheduleBotReply(room.id, room.name, (room as any).botId as string, content, channelId ?? null);
         }
@@ -1494,25 +1549,21 @@ io.on("connection", (socket) => {
                 data: { messageId: message.id, roomId: room.id, channelId: channelId ?? null, claimantId: user.id, text: content.slice(0, 500), status: "PENDING" },
               });
               io.to(emitTarget).emit("claimStaked", { claimId: claim.id, messageId: message.id, status: "PENDING", claimantId: user.id, challengeCount: 0 });
-              const proposition = (room as any).proposition ?? null;
-              // Fetch the 3 most recent prior messages as context so the evaluator
-              // can tell critiques and challenges apart from standalone factual claims.
-              const priorMsgs = await (prisma as any).message.findMany({
-                where: { roomId: room.id, channelId: channelId ?? null, id: { not: message.id }, senderType: SenderType.HUMAN },
-                orderBy: { createdAt: "desc" },
-                take: 3,
-                include: { user: { select: { username: true } } },
-              });
-              const priorContext = (priorMsgs as any[]).reverse()
-                .map((m: any) => `${m.user?.username ?? "User"}: ${(m.content as string).slice(0, 300)}`)
-                .join("\n");
-              const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(content, priorContext, proposition);
+              // A match's topic lives in matchConfig, not Room.proposition, so
+              // claims in a match were rated for "relevance" against nothing —
+              // and relevance is a quarter of the score the bar is built on.
+              const proposition = (room as any).proposition ?? match?.topic ?? null;
+              // The 3 prior messages let the evaluator tell critiques and
+              // challenges apart from standalone factual claims.
+              const context = await priorContext(room.id, channelId ?? null, message.createdAt);
+              const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(content, context, proposition);
               await (prisma as any).claim.update({
                 where: { id: claim.id },
                 data: { status: verdict, verdict: reasoning, relevance, updatedAt: new Date() },
               });
               await prisma.$executeRawUnsafe(`UPDATE "Claim" SET evidence=$1,logic=$2,impact=$3,score=$4 WHERE id=$5`, evidence, logic, impact, claimScore, claim.id);
               io.to(emitTarget).emit("claimVerdict", { claimId: claim.id, messageId: message.id, status: verdict, reasoning, claimantId: user.id, challengeCount: 0, score: claimScore, relevance, evidence, logic, impact });
+              if (match?.isRapid) recomputePropositionBar(room.name, { record: false }).catch(() => {});
               if (!isOpinionated) {
                 const cred = await computeCredibility(user.id, prisma);
                 io.to(emitTarget).emit("credibilityUpdate", cred);
@@ -1529,8 +1580,11 @@ io.on("connection", (socket) => {
           await redis.lPush(windowKey, JSON.stringify({ role: "human", content, username }));
           await redis.lTrim(windowKey, 0, WINDOW_SIZE - 1);
           const aiDeps = { redis, io, prisma, emitRoom: emitTarget, aiPersona: room.aiPersona ?? undefined, roomName: room.name, channelId: channelId ?? null };
-          if (!isOpinionated && !(room as any).isBotRoom) scheduleAI(channelId ?? roomId, aiDeps);
-          if (/@claude\b/i.test(content)) {
+          // No assistant in a match. The poll scanner suggests votes, which
+          // mean nothing between two debaters, and an @claude that answers
+          // would write either side's argument for them.
+          if (!isOpinionated && !(room as any).isBotRoom && !isCompetitiveRoom) scheduleAI(channelId ?? roomId, aiDeps);
+          if (!isCompetitiveRoom && /@claude\b/i.test(content)) {
             respondToMention(content, channelId ?? roomId, aiDeps);
           }
           // Notify @mentioned users (excluding @claude handled above)
@@ -1660,6 +1714,12 @@ io.on("connection", (socket) => {
       // fresh content by editing an existing message either.
       const emRoom = await prisma.room.findUnique({ where: { id: msg.roomId }, select: { id: true, name: true, creatorId: true, isDM: true } });
       if (emRoom && await moderationBlocksContent(emRoom.name, emRoom, socketUser.id)) return;
+      // In a match, what you said is what was scored. Editing rewrote the words
+      // and kept the verdict, so a message could be judged, then changed.
+      if (emRoom?.name.startsWith("comp-")) {
+        socket.emit("error", { message: "Messages in a match can't be edited." });
+        return;
+      }
       await prisma.$executeRawUnsafe(
         `UPDATE "Message" SET "content" = $1, "editedAt" = NOW() WHERE "id" = $2`,
         trimmed, messageId
@@ -1678,11 +1738,17 @@ io.on("connection", (socket) => {
       if (!msg) return;
       const requestingUser = await prisma.user.findUnique({ where: { id: socketUser.id } });
       const isAdmin = requestingUser?.isAdmin ?? false;
+      const delRoom = await prisma.room.findUnique({ where: { id: msg.roomId }, select: { id: true, name: true, creatorId: true } });
       if (msg.userId !== socketUser.id && !isAdmin) {
         // Not the author and not a global admin — allow only if the caller can
         // moderate this room, so owners and moderators can remove others' messages.
-        const room = await prisma.room.findUnique({ where: { id: msg.roomId }, select: { id: true, creatorId: true } });
-        if (!room || !(await canModerateRoom(socketUser.id, room, isAdmin))) return;
+        if (!delRoom || !(await canModerateRoom(socketUser.id, delRoom, isAdmin))) return;
+      }
+      // A debater can't take back what they said mid-match; an admin can still
+      // remove something abusive.
+      if (delRoom?.name.startsWith("comp-") && !isAdmin) {
+        socket.emit("error", { message: "Messages in a match can't be deleted." });
+        return;
       }
       await prisma.$executeRawUnsafe(`UPDATE "Message" SET "deletedAt" = NOW() WHERE "id" = $1`, messageId);
       const target = channelId ? `channel:${channelId}` : roomName;
@@ -1703,6 +1769,9 @@ io.on("connection", (socket) => {
         socket.emit("summarizeDone");
         return;
       }
+      // Not mid-Rapid: a private AI digest of the round is an assistant for one
+      // side. The client doesn't offer it there; this is for a crafted emit.
+      if (roomId.startsWith("comp-") && (await matchContext(room.id))?.isRapid) { socket.emit("summarizeDone"); return; }
       await summarizeConversation({ roomId, redis, io, prisma, since, channelId: channelId ?? null, socketId: socket.id });
     } catch (err) {
       console.error("[summarize]", err);
@@ -1816,12 +1885,18 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("stakeClaim", async ({ messageId, roomId, channelId, text }: {
-    messageId: string; roomId: string; channelId?: string | null; text: string;
+  socket.on("stakeClaim", async ({ messageId, roomId, channelId }: {
+    messageId: string; roomId: string; channelId?: string | null;
   }) => {
     try {
       const room = await prisma.room.findUnique({ where: { name: roomId } });
       if (!room) return;
+      // You stake your own words. This took the claimant from the socket but
+      // the text from the payload, so anyone could stake someone else's message
+      // — with whatever text they liked — as their own claim.
+      const msg = await prisma.message.findUnique({ where: { id: messageId } });
+      if (!msg || msg.roomId !== room.id || msg.userId !== socketUser.id || (msg as any).deletedAt) return;
+      const text = msg.content;
       // A muted user, or a non-moderator in a locked room, can't stake a claim —
       // it broadcasts their text and triggers a paid evaluation.
       if (await moderationBlocksContent(roomId, room as any, socketUser.id)) return;
@@ -1846,14 +1921,17 @@ io.on("connection", (socket) => {
 
       // Evaluate asynchronously
       try {
-        const proposition = (room as any).proposition ?? null;
-        const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(text, "", proposition);
+        const match = room.name.startsWith("comp-") ? await matchContext(room.id) : null;
+        const proposition = (room as any).proposition ?? match?.topic ?? null;
+        const context = await priorContext(room.id, msg.channelId, msg.createdAt);
+        const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(text, context, proposition);
         await (prisma as any).claim.update({
           where: { id: claim.id },
           data: { status: verdict, verdict: reasoning, relevance, updatedAt: new Date() },
         });
         await prisma.$executeRawUnsafe(`UPDATE "Claim" SET evidence=$1,logic=$2,impact=$3,score=$4 WHERE id=$5`, evidence, logic, impact, claimScore, claim.id);
         io.to(emitTarget).emit("claimVerdict", { claimId: claim.id, messageId, status: verdict, reasoning, claimantId: socketUser.id, challengeCount: 0, score: claimScore, relevance, evidence, logic, impact });
+        if (match?.isRapid) recomputePropositionBar(room.name, { record: false }).catch(() => {});
         if (!isClaimOpinionated) {
           const cred = await computeCredibility(socketUser.id, prisma);
           io.to(emitTarget).emit("credibilityUpdate", cred);
@@ -1871,8 +1949,8 @@ io.on("connection", (socket) => {
     claimId: string; roomId: string; channelId?: string | null;
   }) => {
     try {
-      const claim = await (prisma as any).claim.findUnique({ where: { id: claimId } });
-      if (!claim) return;
+      const claim = await (prisma as any).claim.findUnique({ where: { id: claimId }, include: { message: true } });
+      if (!claim || claim.status === "PENDING") return;
 
       // You can't challenge your own claim, and a second challenge from the same
       // user shouldn't inflate the count or burn another paid re-evaluation — the
@@ -1881,9 +1959,25 @@ io.on("connection", (socket) => {
         socket.emit("error", { message: "You can't challenge your own claim." });
         return;
       }
+      const claimRoom = await prisma.room.findUnique({ where: { id: claim.roomId } });
+      if (!claimRoom) return;
+      // In a match only the debaters can contest what's said. A spectator's
+      // challenge re-runs the judge on one side's claim — a vote on the outcome.
+      const match = claimRoom.name.startsWith("comp-") ? await matchContext(claimRoom.id) : null;
+      if (match && match.participants.length && !match.participants.includes(socketUser.id)) return;
+
       const emitTarget = channelId ? `channel:${channelId}` : roomId;
-      const already = await (prisma as any).claimChallenge.findFirst({ where: { claimId, challengerId: socketUser.id } });
-      if (already) {
+      // Check-then-insert under a lock on (claim, challenger). Unlocked, two
+      // challenges sent together both saw "not yet challenged" and both landed
+      // — a double-click was still two re-judgements.
+      const fresh = await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `challenge:${claimId}:${socketUser.id}`);
+        const prior = await (tx as any).claimChallenge.findFirst({ where: { claimId, challengerId: socketUser.id } });
+        if (prior) return false;
+        await (tx as any).claimChallenge.create({ data: { claimId, challengerId: socketUser.id } });
+        return true;
+      });
+      if (!fresh) {
         const count = await (prisma as any).claimChallenge.count({ where: { claimId } });
         socket.emit("claimVerdict", {
           claimId, messageId: claim.messageId, status: claim.status, reasoning: claim.verdict,
@@ -1893,10 +1987,6 @@ io.on("connection", (socket) => {
         });
         return;
       }
-
-      await (prisma as any).claimChallenge.create({
-        data: { claimId, challengerId: socketUser.id },
-      });
 
       const challenges = await (prisma as any).claimChallenge.findMany({ where: { claimId } });
 
@@ -1915,13 +2005,16 @@ io.on("connection", (socket) => {
         return;
       }
 
-      // Re-evaluate with fresh eyes
+      // Re-evaluate with fresh eyes — but with the same conversation the first
+      // judgement had. This replaced the context with a note that the claim was
+      // challenged, so a rebuttal was re-judged as if nobody had said anything
+      // before it.
       try {
-        const claimRoom = await prisma.room.findUnique({ where: { id: claim.roomId } });
-        const proposition = (claimRoom as any)?.proposition ?? null;
+        const proposition = (claimRoom as any).proposition ?? match?.topic ?? null;
+        const context = await priorContext(claim.roomId, claim.message?.channelId ?? null, claim.message?.createdAt ?? new Date());
         const { verdict, reasoning, relevance, evidence, logic, impact, score: claimScore } = await evaluateClaim(
           claim.text,
-          `This claim has been challenged ${challenges.length} time(s). Be extra rigorous.`,
+          `${context}\n\n(This claim has been challenged ${challenges.length} time(s). Be extra rigorous.)`,
           proposition,
         );
         await (prisma as any).claim.update({
@@ -1933,6 +2026,7 @@ io.on("connection", (socket) => {
         io.to(emitTarget).emit("claimVerdict", { claimId, messageId: claim.messageId, status: verdict, reasoning, claimantId: claim.claimantId, challengeCount: challenges.length, score: claimScore, relevance, evidence, logic, impact });
         io.to(emitTarget).emit("credibilityUpdate", cred);
         updateUserClaimStats(claim.claimantId).catch(() => {});
+        if (match?.isRapid) recomputePropositionBar(claimRoom.name, { record: false }).catch(() => {});
       } catch (e) {
         console.error("[challengeClaim] evaluation error:", e);
       }
@@ -2529,6 +2623,39 @@ const PROP_PRIOR = 50;
 // roomName -> which sides have spoken since the last bar update
 const exchangeTracker = new Map<string, { a: boolean; b: boolean }>();
 
+// What a competitive room is about and who is in it. Read off matchConfig, a
+// raw column the Prisma model doesn't know — hence the query rather than a
+// select. Null for rooms that aren't matches.
+interface MatchContext { topic: string | null; isRapid: boolean; participants: string[] }
+async function matchContext(roomId: string): Promise<MatchContext | null> {
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ matchConfig: string | null }[]>(
+      `SELECT "matchConfig" FROM "Room" WHERE id = $1`, roomId,
+    );
+    const raw = rows[0]?.matchConfig;
+    if (!raw) return null;
+    const cfg = JSON.parse(raw);
+    const participants: string[] = cfg.isTeam
+      ? [...(cfg.teamA ?? []), ...(cfg.teamB ?? [])]
+      : [cfg.challengerId, cfg.challengedId].filter((x: unknown): x is string => typeof x === "string");
+    return { topic: typeof cfg.topic === "string" ? cfg.topic : null, isRapid: cfg.isRapid === true, participants };
+  } catch {
+    return null;
+  }
+}
+
+// The three human messages before `before` in the same thread — what the
+// claim evaluator needs to tell a rebuttal from a standalone assertion.
+async function priorContext(roomId: string, channelId: string | null, before: Date): Promise<string> {
+  const prior = await prisma.message.findMany({
+    where: { roomId, channelId, senderType: SenderType.HUMAN, createdAt: { lt: before } },
+    orderBy: { createdAt: "desc" },
+    take: 3,
+    include: { user: { select: { username: true } } },
+  });
+  return prior.reverse().map((m) => `${m.user?.username ?? "User"}: ${m.content.slice(0, 300)}`).join("\n");
+}
+
 function sharpenProb(p: number): number {
   const g = BAR_SHARPEN;
   const a = Math.pow(p, g), b = Math.pow(1 - p, g);
@@ -2548,7 +2675,14 @@ async function createProposition(opts: { roomName: string; matchType: "1v1" | "t
 }
 
 // Recompute the sharpened proposition-bar probability from room-scoped claims.
-async function recomputePropositionBar(roomName: string): Promise<void> {
+//
+// `record: false` refreshes the live bar without appending a trajectory point or
+// advancing the exchange counter. Rapid refreshes on every verdict so the bar
+// moves when an argument lands — the exchange-gated recompute alone always ran
+// while the second message's claim was still PENDING, so the bar lagged a whole
+// exchange behind what had been said. The Tape is labelled by exchange, though,
+// so only the exchange-boundary recompute writes a point.
+async function recomputePropositionBar(roomName: string, { record = true }: { record?: boolean } = {}): Promise<void> {
   try {
     const mRows = await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM "MatchProposition" WHERE "roomName"=$1 AND status='open' LIMIT 1`, roomName);
     if (!mRows.length) return;
@@ -2578,6 +2712,11 @@ async function recomputePropositionBar(roomName: string): Promise<void> {
     const pa = strength(sideA), pb = strength(sideB);
     const raw = pa / (pa + pb);   // both sides carry the prior, so this is always defined
     const priceA = sharpenProb(raw);
+    if (!record) {
+      await prisma.$executeRawUnsafe(`UPDATE "MatchProposition" SET "priceA"=$1 WHERE "roomName"=$2`, priceA, roomName);
+      io.to(roomName).emit("propositionUpdate", { roomName, priceA, priceB: 1 - priceA });
+      return;
+    }
     await prisma.$executeRawUnsafe(`UPDATE "MatchProposition" SET "priceA"=$1, "lastExchange"="lastExchange"+1 WHERE "roomName"=$2`, priceA, roomName);
 
     // Keep the TRAJECTORY, not just the latest value. The UPDATE above overwrites
@@ -3579,6 +3718,14 @@ const RAPID_LOCK_KEY = 8123407;            // advisory lock id — serialises pa
 // end by, or it leaks a set per abandoned room.
 const rapidMoveOnVotes = new Map<string, Set<string>>();
 
+// How long settling waits for verdicts still pending when both sides agree to
+// end. Bounded: a claim whose evaluation failed stays PENDING forever.
+const RAPID_VERDICT_WAIT_MS = 8000;
+
+// userId -> the pending forfeit for a player whose last socket dropped.
+const rapidDisconnects = new Map<string, ReturnType<typeof setTimeout>>();
+const RAPID_RECONNECT_GRACE_MS = 15_000;
+
 interface RapidPairing {
   roomName: string;
   topic: string;
@@ -3700,7 +3847,10 @@ async function startRapidMatch(p: RapidPairing): Promise<void> {
     type: "manual",
   });
 
-  const room = await prisma.room.create({ data: { name: p.roomName, isPrivate: false, creatorId: p.a.userId } } as any);
+  // No creator. Room powers — kick, turn-taking mode, stances, moderation,
+  // delete — are gated on creatorId, so making the challenger the "owner"
+  // handed one debater the means to kick or gag the other mid-round.
+  const room = await prisma.room.create({ data: { name: p.roomName, isPrivate: false } } as any);
   await prisma.$executeRawUnsafe(`UPDATE "Room" SET "matchConfig" = $1 WHERE "id" = $2`, matchConfig, room.id);
   await prisma.roomMember.createMany({ data: ids.map((userId) => ({ userId, roomId: room.id })) } as any);
 
@@ -3800,6 +3950,14 @@ async function settleRapidOnBar(roomName: string): Promise<void> {
       return;
     }
 
+    // Judging takes a second or two per message, so whatever was said last is
+    // usually still PENDING when the second "move on" lands — and the bar only
+    // reads judged claims, so the closing argument never counted. The round is
+    // already 'closing' (claimed above), which stops new messages; wait,
+    // boundedly, for the ones in flight, and tell both sides why it's paused.
+    io.to(roomName).emit("rapidSettling", { roomName });
+    await waitForVerdicts(state.roomId, RAPID_VERDICT_WAIT_MS);
+
     // Bring the bar up to date before reading a leader off it.
     await recomputePropositionBar(roomName);
     const propRows = await prisma.$queryRawUnsafe<{ priceA: number }[]>(
@@ -3858,6 +4016,17 @@ async function forfeitRapidRound(roomName: string, leaverId: string): Promise<vo
       "The other debater left the round. Leaving forfeits, whatever the bar said.",
     ).catch(() => null);
   } catch (e) { console.error("[forfeitRapidRound]", e); }
+}
+
+async function waitForVerdicts(roomId: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = await prisma.$queryRawUnsafe<{ n: number }[]>(
+      `SELECT COUNT(*)::int AS n FROM "Claim" WHERE "roomId" = $1 AND status = 'PENDING'`, roomId,
+    );
+    if (!rows[0]?.n) return;
+    await new Promise((r) => setTimeout(r, 400));
+  }
 }
 
 interface ActiveRapid { match: any; roomId: string }
@@ -7787,7 +7956,8 @@ app.get("/api/rooms/:name/claims", async (req, res) => {
     const claims = await prisma.$queryRawUnsafe<any[]>(
       `SELECT c.id, c."messageId", c."claimantId", c.text, c.status,
               c.verdict AS reasoning, c.relevance, c.evidence, c.logic, c.impact, c.score,
-              c."createdAt", c."channelId", u.username AS "claimantName"
+              c."createdAt", c."channelId", u.username AS "claimantName",
+              (SELECT COUNT(*)::int FROM "ClaimChallenge" cc WHERE cc."claimId" = c.id) AS "challengeCount"
        FROM "Claim" c
        LEFT JOIN "User" u ON u.id = c."claimantId"
        WHERE c."roomId" = $1 AND c.status != 'PENDING'

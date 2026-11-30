@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 // Best-effort in-memory rate limiter for Next.js route handlers (auth, email,
-// vibe-search). On serverless (Vercel) module memory is per-instance and not shared
+// profile). On serverless (Vercel) module memory is per-instance and not shared
 // across cold starts, so this is a baseline brake against a single sustained source
 // — not a hard distributed limit. For production-grade limits back it with a shared
 // store (Upstash/Redis). It still meaningfully raises the bar on the paid-AI,

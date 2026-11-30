@@ -14,9 +14,15 @@ let socket: Socket | null = null;
 // That keeps getSocket() synchronous for its callers, and it re-runs on every
 // reconnect, so a token refreshed mid-session is picked up for free.
 export function getSocket(): Socket {
-  // Reuse if connected or mid-connection (disconnected=false covers both states).
-  // Only destroy and recreate when the socket has been fully closed.
-  if (socket && !socket.disconnected) return socket;
+  // Reuse if connected or mid-connection. This used to test `!disconnected`,
+  // but in socket.io-client v4 `disconnected` is just `!connected` — true for
+  // the whole handshake. So any second getSocket() during connect (and on a
+  // cold page load several components call it at once) killed the socket in
+  // flight and made a new one, stranding every listener already attached: a
+  // room opened by refresh or direct link got no history and no live events.
+  // `active` holds from open() until the socket is torn down, by disconnect()
+  // or a handshake the server refused — exactly when recreating is right.
+  if (socket?.active) return socket;
   if (socket) { socket.disconnect(); socket = null; }
 
   socket = io(process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:3001", {
